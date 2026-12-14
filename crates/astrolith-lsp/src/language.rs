@@ -30,6 +30,8 @@ pub struct ServerDef {
     pub binaries: &'static [&'static str],
     /// Fixed arguments passed before any client arguments.
     pub args: &'static [&'static str],
+    /// npm packages required to install this server into the managed LSP directory.
+    pub packages: &'static [&'static str],
 }
 
 impl LanguageId {
@@ -100,38 +102,45 @@ impl LanguageId {
                 id: "astro",
                 binaries: &["astro-ls"],
                 args: &["--stdio"],
+                packages: &["@astrojs/language-server", "typescript"],
             }),
             Self::TypeScript | Self::TypeScriptReact | Self::JavaScript | Self::JavaScriptReact => {
                 Some(ServerDef {
                     id: "typescript",
                     binaries: &["typescript-language-server"],
                     args: &["--stdio"],
+                    packages: &["typescript-language-server", "typescript"],
                 })
             }
             Self::Json | Self::Jsonc => Some(ServerDef {
                 id: "json",
                 binaries: &["vscode-json-language-server"],
                 args: &["--stdio"],
+                packages: &["vscode-langservers-extracted"],
             }),
             Self::Css | Self::Scss | Self::Less => Some(ServerDef {
                 id: "css",
                 binaries: &["vscode-css-language-server"],
                 args: &["--stdio"],
+                packages: &["vscode-langservers-extracted"],
             }),
             Self::Html => Some(ServerDef {
                 id: "html",
                 binaries: &["vscode-html-language-server"],
                 args: &["--stdio"],
+                packages: &["vscode-langservers-extracted"],
             }),
             Self::Svelte => Some(ServerDef {
                 id: "svelte",
                 binaries: &["svelteserver"],
                 args: &["--stdio"],
+                packages: &["svelte-language-server"],
             }),
             Self::Vue => Some(ServerDef {
                 id: "vue",
                 binaries: &["vue-language-server"],
                 args: &["--stdio"],
+                packages: &["@vue/language-server"],
             }),
             Self::Markdown => None,
         }
@@ -193,6 +202,7 @@ mod tests {
         ] {
             let server = language.server().unwrap_or_else(|| panic!("{language:?}"));
             assert!(!server.binaries.is_empty());
+            assert!(!server.packages.is_empty());
             assert_eq!(server.args, ["--stdio"]);
         }
         assert!(LanguageId::Markdown.server().is_none());
