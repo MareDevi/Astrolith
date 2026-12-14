@@ -5,30 +5,36 @@
 //! background executor, so rendering and typing stay independent of it.
 
 use std::{
+    collections::{BTreeMap, HashMap},
     ops::Range,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use astrolith_lsp::{
-    ClientHandle, code_action_params, completion_params, convert_positions, definition_params,
-    hover_params, methods, uri_from_path, utf16_position_to_char,
+    ClientHandle, code_action_params_with_diagnostics, completion_params, convert_positions,
+    definition_params, document_symbol_params, formatting_params, hover_params, methods,
+    offset_to_position, prepare_rename_params, references_params, rename_params, uri_from_path,
+    utf16_position_to_char, utf16_range_to_byte_range, utf16_range_to_char_range,
 };
 use gpui_kit::{
     App, AppContext as _, BackgroundExecutor, Entity, SharedString, Task, Window,
     component::highlighter::{Diagnostic, DiagnosticSet},
     component::input::{
         CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider,
-        Rope,
+        Rope, highlight_characters,
     },
+    px,
 };
 use lsp_types::{
-    CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse, GotoDefinitionResponse,
-    Hover, LocationLink, WorkspaceEdit,
+    CodeAction, CodeActionOrCommand, CompletionContext, CompletionResponse,
+    DocumentChangeOperation, DocumentChanges, DocumentSymbol, DocumentSymbolResponse,
+    GotoDefinitionResponse, Hover, LocationLink, OneOf, PrepareRenameResponse, WorkspaceEdit,
 };
 
 /// How long a server that acknowledged `shutdown` gets to exit on its own.
@@ -68,12 +74,18 @@ where
 }
 
 /// The providers a server advertised in its `initialize` result.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProviderSupport {
     pub completion: bool,
+    pub trigger_characters: Vec<String>,
     pub hover: bool,
     pub definition: bool,
     pub code_actions: bool,
+    pub document_symbol: bool,
+    pub references: bool,
+    pub rename: bool,
+    pub prepare_rename: bool,
+    pub formatting: bool,
     pub incremental_sync: bool,
 }
 
@@ -81,19 +93,48 @@ impl ProviderSupport {
     pub(crate) fn from_capabilities(capabilities: &lsp_types::ServerCapabilities) -> Self {
         Self {
             completion: capabilities.completion_provider.is_some(),
+            trigger_characters: capabilities
+                .completion_provider
+                .as_ref()
+                .and_then(|options| options.trigger_characters.clone())
+                .unwrap_or_default(),
             hover: match capabilities.hover_provider {
                 Some(lsp_types::HoverProviderCapability::Simple(advertised)) => advertised,
                 Some(lsp_types::HoverProviderCapability::Options(_)) => true,
                 None => false,
             },
             definition: match &capabilities.definition_provider {
-                Some(lsp_types::OneOf::Left(advertised)) => *advertised,
-                Some(lsp_types::OneOf::Right(_)) => true,
+                Some(OneOf::Left(advertised)) => *advertised,
+                Some(OneOf::Right(_)) => true,
                 None => false,
             },
             code_actions: match &capabilities.code_action_provider {
                 Some(lsp_types::CodeActionProviderCapability::Simple(advertised)) => *advertised,
                 Some(lsp_types::CodeActionProviderCapability::Options(_)) => true,
+                None => false,
+            },
+            document_symbol: match &capabilities.document_symbol_provider {
+                Some(OneOf::Left(advertised)) => *advertised,
+                Some(OneOf::Right(_)) => true,
+                None => false,
+            },
+            references: match &capabilities.references_provider {
+                Some(OneOf::Left(advertised)) => *advertised,
+                Some(OneOf::Right(_)) => true,
+                None => false,
+            },
+            rename: match &capabilities.rename_provider {
+                Some(OneOf::Left(advertised)) => *advertised,
+                Some(OneOf::Right(_)) => true,
+                None => false,
+            },
+            prepare_rename: matches!(
+                &capabilities.rename_provider,
+                Some(OneOf::Right(options)) if options.prepare_provider == Some(true)
+            ),
+            formatting: match &capabilities.document_formatting_provider {
+                Some(OneOf::Left(advertised)) => *advertised,
+                Some(OneOf::Right(_)) => true,
                 None => false,
             },
             incremental_sync: match capabilities.text_document_sync.as_ref() {
@@ -114,17 +155,25 @@ pub(crate) fn install(
     editor: &Entity<EditorState>,
     handle: ClientHandle,
     uri: lsp_types::Uri,
-    support: ProviderSupport,
+    support: &ProviderSupport,
+    diagnostics: Arc<Mutex<Vec<lsp_types::Diagnostic>>>,
     cx: &mut App,
 ) {
     editor.update(cx, |editor, cx| {
         let provider = Rc::new(LspProvider {
             handle: handle.clone(),
             uri: uri.clone(),
+            trigger_characters: support.trigger_characters.clone(),
             completions: CompletionGate::default(),
         });
-        let actions = Rc::new(CodeActions { handle, uri });
+        let actions = Rc::new(CodeActions {
+            handle,
+            uri,
+            diagnostics,
+        });
         let lsp = editor.lsp_mut();
+        lsp.set_completion_highlighter(Rc::new(highlight_characters));
+        lsp.completion_menu.max_width = px(420.);
         lsp.completion_provider = if support.completion {
             Some(provider.clone())
         } else {
@@ -218,8 +267,30 @@ pub(crate) fn apply_diagnostics(
     });
 }
 
-pub(crate) fn uri_for(path: &std::path::Path) -> Option<lsp_types::Uri> {
+pub(crate) fn uri_for(path: &Path) -> Option<lsp_types::Uri> {
     uri_from_path(path).ok()
+}
+
+pub(crate) fn path_from_uri(uri: &lsp_types::Uri) -> Option<PathBuf> {
+    url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
+}
+
+/// Run an LSP request future inside the Tokio service runtime when available,
+/// so `tokio::time::timeout` in `ClientHandle::request` always has a reactor.
+fn spawn_lsp_request<T: Send + 'static>(
+    cx: &App,
+    future: impl std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> Task<anyhow::Result<T>> {
+    if cx.has_global::<crate::runtime::ServiceRuntime>() {
+        let task = crate::runtime::spawn(cx, future);
+        cx.background_spawn(async move {
+            task.await
+                .map_err(|error| anyhow::anyhow!(error))
+                .and_then(|result| result)
+        })
+    } else {
+        cx.background_spawn(future)
+    }
 }
 
 /// Type-ahead completion waits this long so one request serves a burst.
@@ -267,6 +338,7 @@ pub(crate) async fn complete_after_debounce(
 struct LspProvider {
     handle: ClientHandle,
     uri: lsp_types::Uri,
+    trigger_characters: Vec<String>,
     completions: CompletionGate,
 }
 
@@ -298,7 +370,7 @@ impl CompletionProvider for LspProvider {
             COMPLETION_DEBOUNCE
         };
         let trigger_character = trigger.trigger_character.clone();
-        cx.background_spawn(async move {
+        spawn_lsp_request(cx, async move {
             if !complete_after_debounce(&executor, &gate, claim, debounce).await {
                 return Ok(CompletionResponse::Array(Vec::new()));
             }
@@ -311,6 +383,9 @@ impl CompletionProvider for LspProvider {
                 .request(methods::COMPLETION, params)
                 .await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            if value.is_null() {
+                return Ok(CompletionResponse::Array(Vec::new()));
+            }
             convert_positions(&mut value, &plain);
             serde_json::from_value(value)
                 .map_err(|error| anyhow::anyhow!("invalid completion response: {error}"))
@@ -318,12 +393,18 @@ impl CompletionProvider for LspProvider {
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
+        if self
+            .trigger_characters
+            .iter()
+            .any(|trigger| !trigger.is_empty() && new_text.ends_with(trigger.as_str()))
+        {
+            return true;
+        }
         new_text.chars().next_back().is_some_and(|character| {
             character.is_alphanumeric()
-                || matches!(
-                    character,
-                    '_' | '.' | '$' | '@' | '/' | '-' | '"' | '\'' | '<'
-                )
+                || character == '_'
+                || (self.trigger_characters.is_empty()
+                    && matches!(character, '.' | '$' | '@' | '/' | '-' | '"' | '\'' | '<'))
         })
     }
 }
@@ -339,7 +420,7 @@ impl HoverProvider for LspProvider {
         let handle = self.handle.clone();
         let uri = self.uri.clone();
         let plain = text.to_string();
-        cx.background_spawn(async move {
+        spawn_lsp_request(cx, async move {
             let value = handle
                 .request(methods::HOVER, hover_params(&uri, &plain, offset))
                 .await
@@ -356,6 +437,52 @@ impl HoverProvider for LspProvider {
     }
 }
 
+/// Convert a `textDocument/definition` response into `LocationLink`s.
+///
+/// Ranges pointing into the source document are converted from UTF-16 to
+/// character coordinates for the current editor; cross-file target ranges keep
+/// their UTF-16 positions so the workspace converts them against the target
+/// file's actual text.
+pub(crate) fn normalize_definition_response(
+    response: GotoDefinitionResponse,
+    source_uri: &lsp_types::Uri,
+    source_text: &str,
+) -> Vec<LocationLink> {
+    let links = match response {
+        GotoDefinitionResponse::Scalar(location) => vec![LocationLink {
+            origin_selection_range: None,
+            target_uri: location.uri,
+            target_range: location.range,
+            target_selection_range: location.range,
+        }],
+        GotoDefinitionResponse::Array(locations) => locations
+            .into_iter()
+            .map(|location| LocationLink {
+                origin_selection_range: None,
+                target_uri: location.uri,
+                target_range: location.range,
+                target_selection_range: location.range,
+            })
+            .collect(),
+        GotoDefinitionResponse::Link(links) => links,
+    };
+
+    links
+        .into_iter()
+        .map(|mut link| {
+            if let Some(origin) = link.origin_selection_range {
+                link.origin_selection_range = Some(utf16_range_to_char_range(source_text, origin));
+            }
+            if same_document(source_uri, &link.target_uri) {
+                link.target_range = utf16_range_to_char_range(source_text, link.target_range);
+                link.target_selection_range =
+                    utf16_range_to_char_range(source_text, link.target_selection_range);
+            }
+            link
+        })
+        .collect()
+}
+
 impl DefinitionProvider for LspProvider {
     fn definitions(
         &self,
@@ -367,32 +494,17 @@ impl DefinitionProvider for LspProvider {
         let handle = self.handle.clone();
         let uri = self.uri.clone();
         let plain = text.to_string();
-        cx.background_spawn(async move {
-            let mut value = handle
+        spawn_lsp_request(cx, async move {
+            let value = handle
                 .request(methods::DEFINITION, definition_params(&uri, &plain, offset))
                 .await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            convert_positions(&mut value, &plain);
+            if value.is_null() {
+                return Ok(Vec::new());
+            }
             let response: GotoDefinitionResponse = serde_json::from_value(value)
                 .map_err(|error| anyhow::anyhow!("invalid definition response: {error}"))?;
-            Ok(match response {
-                GotoDefinitionResponse::Scalar(location) => vec![LocationLink {
-                    origin_selection_range: None,
-                    target_uri: location.uri,
-                    target_range: location.range,
-                    target_selection_range: location.range,
-                }],
-                GotoDefinitionResponse::Array(locations) => locations
-                    .into_iter()
-                    .map(|location| LocationLink {
-                        origin_selection_range: None,
-                        target_uri: location.uri,
-                        target_range: location.range,
-                        target_selection_range: location.range,
-                    })
-                    .collect(),
-                GotoDefinitionResponse::Link(links) => links,
-            })
+            Ok(normalize_definition_response(response, &uri, &plain))
         })
     }
 }
@@ -400,6 +512,7 @@ impl DefinitionProvider for LspProvider {
 struct CodeActions {
     handle: ClientHandle,
     uri: lsp_types::Uri,
+    diagnostics: Arc<Mutex<Vec<lsp_types::Diagnostic>>>,
 }
 
 impl CodeActionProvider for CodeActions {
@@ -417,15 +530,22 @@ impl CodeActionProvider for CodeActions {
         let handle = self.handle.clone();
         let uri = self.uri.clone();
         let plain = state.read(cx).text().to_string();
-        cx.background_spawn(async move {
-            let mut value = handle
+        let raw_diagnostics = self
+            .diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        spawn_lsp_request(cx, async move {
+            let value = handle
                 .request(
                     methods::CODE_ACTION,
-                    code_action_params(&uri, &plain, range),
+                    code_action_params_with_diagnostics(&uri, &plain, range, &raw_diagnostics),
                 )
                 .await
                 .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-            convert_positions(&mut value, &plain);
+            if value.is_null() {
+                return Ok(Vec::new());
+            }
             let actions: Vec<CodeActionOrCommand> = serde_json::from_value(value)
                 .map_err(|error| anyhow::anyhow!("invalid code action response: {error}"))?;
             Ok(actions
@@ -451,37 +571,447 @@ impl CodeActionProvider for CodeActions {
         let Some(edit) = action.edit else {
             return Task::ready(Ok(()));
         };
-        apply_workspace_edit(&state, &self.uri, edit, window, cx);
+        apply_workspace_edit_to_editor(&state, &self.uri, &edit, window, cx);
         Task::ready(Ok(()))
     }
 }
 
+/// Extract per-URI text edits from a [`WorkspaceEdit`], handling both
+/// `document_changes` (`Edits` and `Operations`) and `changes`.
+pub(crate) fn extract_workspace_edits(
+    edit: &WorkspaceEdit,
+) -> BTreeMap<String, (lsp_types::Uri, Vec<lsp_types::TextEdit>)> {
+    let mut by_uri: BTreeMap<String, (lsp_types::Uri, Vec<lsp_types::TextEdit>)> = BTreeMap::new();
+    let push_document_edit =
+        |target: &mut BTreeMap<String, (lsp_types::Uri, Vec<lsp_types::TextEdit>)>,
+         doc_edit: &lsp_types::TextDocumentEdit| {
+            let entry = target
+                .entry(doc_edit.text_document.uri.as_str().to_owned())
+                .or_insert_with(|| (doc_edit.text_document.uri.clone(), Vec::new()));
+            for text_edit in &doc_edit.edits {
+                match text_edit {
+                    OneOf::Left(plain) => entry.1.push(plain.clone()),
+                    OneOf::Right(annotated) => entry.1.push(annotated.text_edit.clone()),
+                }
+            }
+        };
+
+    if let Some(document_changes) = &edit.document_changes {
+        match document_changes {
+            DocumentChanges::Edits(edits) => {
+                for doc_edit in edits {
+                    push_document_edit(&mut by_uri, doc_edit);
+                }
+            }
+            DocumentChanges::Operations(operations) => {
+                for operation in operations {
+                    if let DocumentChangeOperation::Edit(doc_edit) = operation {
+                        push_document_edit(&mut by_uri, doc_edit);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(changes) = &edit.changes {
+        for (uri, edits) in changes {
+            // Avoid double-applying when a server sends both `documentChanges`
+            // and `changes` for the same document.
+            by_uri
+                .entry(uri.as_str().to_owned())
+                .or_insert_with(|| (uri.clone(), edits.clone()));
+        }
+    }
+
+    by_uri
+}
+
+/// Apply UTF-16 LSP text edits to `text`, returning the updated document.
+///
+/// Edits are applied from the end of the document backward so earlier ranges
+/// never shift later offsets; insertions at the same offset preserve their
+/// original order per the LSP specification.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn apply_utf16_text_edits(text: &str, edits: &[lsp_types::TextEdit]) -> String {
+    if edits.is_empty() {
+        return text.to_owned();
+    }
+    let mut indexed: Vec<(Range<usize>, usize, &str)> = edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            (
+                utf16_range_to_byte_range(text, edit.range),
+                index,
+                edit.new_text.as_str(),
+            )
+        })
+        .collect();
+    indexed.sort_by(|a, b| {
+        b.0.start
+            .cmp(&a.0.start)
+            .then_with(|| b.0.end.cmp(&a.0.end))
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    let mut result = text.to_owned();
+    for (range, _, new_text) in indexed {
+        if range.start <= range.end && range.end <= result.len() {
+            result.replace_range(range, new_text);
+        }
+    }
+    result
+}
+
+/// Convert UTF-16 LSP text edits to reverse-ordered character-based edits
+/// suitable for `EditorState::apply_lsp_edits`.
+fn convert_and_order_editor_edits(
+    text: &str,
+    edits: &[lsp_types::TextEdit],
+) -> Vec<lsp_types::TextEdit> {
+    let mut indexed: Vec<(usize, lsp_types::TextEdit)> = edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            (
+                index,
+                lsp_types::TextEdit {
+                    range: utf16_range_to_char_range(text, edit.range),
+                    new_text: edit.new_text.clone(),
+                },
+            )
+        })
+        .collect();
+    indexed.sort_by(|a, b| {
+        b.1.range
+            .start
+            .cmp(&a.1.range.start)
+            .then_with(|| b.1.range.end.cmp(&a.1.range.end))
+            .then_with(|| b.0.cmp(&a.0))
+    });
+    indexed.into_iter().map(|(_, edit)| edit).collect()
+}
+
 /// Apply the edits that target the open document.
 ///
-/// Cross-file workspace edits are deliberately skipped: opening and editing a
-/// different retained session is the workspace's responsibility, not a
-/// provider's, and half-applying them would be worse than not offering them.
-fn apply_workspace_edit(
+/// Cross-file workspace edits are skipped here: opening and editing retained
+/// sessions belongs to [`crate::project_discovery::ProjectWorkspace`].
+fn apply_workspace_edit_to_editor(
     state: &Entity<EditorState>,
     uri: &lsp_types::Uri,
-    edit: WorkspaceEdit,
+    edit: &WorkspaceEdit,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if let Some(changes) = edit.changes {
-        for (target, edits) in changes {
-            if target.as_str() != uri.as_str() {
-                tracing::info!(document = %target.as_str(), "skipping a cross-file code action edit");
-                continue;
+    let by_uri = extract_workspace_edits(edit);
+    for (_, (target, edits)) in by_uri {
+        if !same_document(uri, &target) {
+            tracing::info!(
+                document = %target.as_str(),
+                "skipping a cross-file code action edit"
+            );
+            continue;
+        }
+        if edits.is_empty() {
+            continue;
+        }
+        let plain = state.read(cx).text().to_string();
+        let converted = convert_and_order_editor_edits(&plain, &edits);
+        state.update(cx, |editor, cx| {
+            editor.apply_lsp_edits(&converted, window, cx);
+        });
+    }
+}
+
+/// One flattened document symbol returned by `textDocument/documentSymbol`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DocumentSymbolEntry {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: lsp_types::SymbolKind,
+    pub container: Option<String>,
+    pub range: lsp_types::Range,
+    pub selection_range: lsp_types::Range,
+    pub depth: usize,
+}
+
+/// Flatten both nested (`DocumentSymbol`) and flat (`SymbolInformation`) LSP
+/// document symbol responses into a depth-annotated display list.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn flatten_document_symbols(
+    response: DocumentSymbolResponse,
+) -> Vec<DocumentSymbolEntry> {
+    let mut entries = Vec::new();
+    match response {
+        DocumentSymbolResponse::Nested(symbols) => {
+            fn visit(
+                symbols: Vec<DocumentSymbol>,
+                depth: usize,
+                container: Option<&str>,
+                out: &mut Vec<DocumentSymbolEntry>,
+            ) {
+                for symbol in symbols {
+                    let next_container = symbol.name.clone();
+                    out.push(DocumentSymbolEntry {
+                        name: symbol.name,
+                        detail: symbol.detail,
+                        kind: symbol.kind,
+                        container: container.map(str::to_owned),
+                        range: symbol.range,
+                        selection_range: symbol.selection_range,
+                        depth,
+                    });
+                    if let Some(children) = symbol.children {
+                        visit(children, depth + 1, Some(&next_container), out);
+                    }
+                }
             }
-            state.update(cx, |editor, cx| {
-                editor.apply_lsp_edits(&edits, window, cx);
-            });
+            visit(symbols, 0, None, &mut entries);
+        }
+        DocumentSymbolResponse::Flat(symbols) => {
+            for symbol in symbols {
+                entries.push(DocumentSymbolEntry {
+                    name: symbol.name,
+                    detail: None,
+                    kind: symbol.kind,
+                    container: symbol.container_name,
+                    range: symbol.location.range,
+                    selection_range: symbol.location.range,
+                    depth: 0,
+                });
+            }
         }
     }
-    if edit.document_changes.is_some() {
-        tracing::info!("skipping a documentChanges code action; only plain edits are applied");
+    entries
+}
+
+/// Request `textDocument/documentSymbol` for `uri`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn request_document_symbols(
+    handle: ClientHandle,
+    uri: lsp_types::Uri,
+) -> Result<Vec<DocumentSymbolEntry>, String> {
+    let value = handle
+        .request(methods::DOCUMENT_SYMBOL, document_symbol_params(&uri))
+        .await
+        .map_err(|error| error.to_string())?;
+    if value.is_null() {
+        return Ok(Vec::new());
     }
+    let response: DocumentSymbolResponse = serde_json::from_value(value)
+        .map_err(|error| format!("invalid documentSymbol response: {error}"))?;
+    Ok(flatten_document_symbols(response))
+}
+
+/// One symbol reference returned by `textDocument/references`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReferenceEntry {
+    pub path: PathBuf,
+    pub uri: lsp_types::Uri,
+    pub range: lsp_types::Range,
+    pub line: usize,
+    pub column: usize,
+    pub preview: String,
+}
+
+/// Request `textDocument/references` at `offset` in `uri`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn request_references(
+    handle: ClientHandle,
+    uri: lsp_types::Uri,
+    text: String,
+    offset: usize,
+) -> Result<Vec<ReferenceEntry>, String> {
+    let value = handle
+        .request(
+            methods::REFERENCES,
+            references_params(&uri, &text, offset, true),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let locations: Vec<lsp_types::Location> = serde_json::from_value(value)
+        .map_err(|error| format!("invalid references response: {error}"))?;
+
+    let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
+    if let Some(current_path) = path_from_uri(&uri) {
+        let canonical = current_path.canonicalize().unwrap_or(current_path);
+        file_cache.insert(canonical, Some(text));
+    }
+
+    let mut entries = Vec::with_capacity(locations.len());
+    for location in locations {
+        let Some(raw_path) = path_from_uri(&location.uri) else {
+            continue;
+        };
+        let path = raw_path.canonicalize().unwrap_or(raw_path);
+        let contents = file_cache
+            .entry(path.clone())
+            .or_insert_with(|| std::fs::read_to_string(&path).ok());
+        let line_text = contents
+            .as_deref()
+            .and_then(|source| source.lines().nth(location.range.start.line as usize));
+        let column = line_text.map_or(location.range.start.character as usize + 1, |line| {
+            utf16_position_to_char(
+                line,
+                lsp_types::Position::new(0, location.range.start.character),
+            )
+            .character as usize
+                + 1
+        });
+        let preview = line_text
+            .map(|line| line.trim().to_owned())
+            .unwrap_or_default();
+        entries.push(ReferenceEntry {
+            path,
+            uri: location.uri,
+            range: location.range,
+            line: location.range.start.line as usize + 1,
+            column,
+            preview,
+        });
+    }
+    Ok(entries)
+}
+
+/// Target symbol span and initial placeholder for a rename operation.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RenamePreparation {
+    pub placeholder: String,
+    pub range: lsp_types::Range,
+}
+
+/// Extract the identifier span surrounding `offset` as a fallback when a server
+/// uses `DefaultBehavior` or does not advertise `prepareProvider`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fallback_rename_preparation(text: &str, offset: usize) -> Option<RenamePreparation> {
+    let is_ident =
+        |character: char| character.is_alphanumeric() || character == '_' || character == '$';
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let mut start = clamped;
+    while start > 0 {
+        let prev = text[..start].chars().next_back()?;
+        if !is_ident(prev) {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    let mut end = clamped;
+    while end < text.len() {
+        let next = text[end..].chars().next()?;
+        if !is_ident(next) {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    if start == end {
+        return None;
+    }
+    Some(RenamePreparation {
+        placeholder: text[start..end].to_owned(),
+        range: lsp_types::Range::new(
+            offset_to_position(text, start),
+            offset_to_position(text, end),
+        ),
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_prepare_rename(
+    response: PrepareRenameResponse,
+    text: &str,
+    offset: usize,
+) -> Option<RenamePreparation> {
+    match response {
+        PrepareRenameResponse::Range(range) => {
+            let bytes = utf16_range_to_byte_range(text, range);
+            Some(RenamePreparation {
+                placeholder: text[bytes].to_owned(),
+                range,
+            })
+        }
+        PrepareRenameResponse::RangeWithPlaceholder { range, placeholder } => {
+            Some(RenamePreparation { placeholder, range })
+        }
+        PrepareRenameResponse::DefaultBehavior { default_behavior } => default_behavior
+            .then(|| fallback_rename_preparation(text, offset))
+            .flatten(),
+    }
+}
+
+/// Request `textDocument/prepareRename` at `offset` in `uri`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn request_prepare_rename(
+    handle: ClientHandle,
+    uri: lsp_types::Uri,
+    text: String,
+    offset: usize,
+) -> Result<Option<RenamePreparation>, String> {
+    let value = handle
+        .request(
+            methods::PREPARE_RENAME,
+            prepare_rename_params(&uri, &text, offset),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let response: PrepareRenameResponse = serde_json::from_value(value)
+        .map_err(|error| format!("invalid prepareRename response: {error}"))?;
+    Ok(parse_prepare_rename(response, &text, offset))
+}
+
+/// Request `textDocument/rename` at `offset` in `uri`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn request_rename(
+    handle: ClientHandle,
+    uri: lsp_types::Uri,
+    text: String,
+    offset: usize,
+    new_name: String,
+) -> Result<Option<WorkspaceEdit>, String> {
+    let value = handle
+        .request(
+            methods::RENAME,
+            rename_params(&uri, &text, offset, &new_name),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if value.is_null() {
+        return Ok(None);
+    }
+    let edit: WorkspaceEdit = serde_json::from_value(value)
+        .map_err(|error| format!("invalid rename response: {error}"))?;
+    Ok(Some(edit))
+}
+
+/// Request `textDocument/formatting` for `uri`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn request_formatting(
+    handle: ClientHandle,
+    uri: lsp_types::Uri,
+    tab_size: u32,
+    insert_spaces: bool,
+) -> Result<Vec<lsp_types::TextEdit>, String> {
+    let value = handle
+        .request(
+            methods::FORMATTING,
+            formatting_params(&uri, tab_size, insert_spaces),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_value(value).map_err(|error| format!("invalid formatting response: {error}"))
 }
 
 #[cfg(test)]
@@ -548,9 +1078,19 @@ mod tests {
     fn capabilities_enable_exactly_the_advertised_providers() {
         let capabilities = lsp_types::ServerCapabilities {
             hover_provider: Some(lsp_types::HoverProviderCapability::Simple(true)),
-            completion_provider: Some(lsp_types::CompletionOptions::default()),
-            definition_provider: Some(lsp_types::OneOf::Left(false)),
+            completion_provider: Some(lsp_types::CompletionOptions {
+                trigger_characters: Some(vec![".".into(), ":".into()]),
+                ..Default::default()
+            }),
+            definition_provider: Some(OneOf::Left(false)),
             code_action_provider: Some(lsp_types::CodeActionProviderCapability::Simple(false)),
+            document_symbol_provider: Some(OneOf::Left(true)),
+            references_provider: Some(OneOf::Left(true)),
+            rename_provider: Some(OneOf::Right(lsp_types::RenameOptions {
+                prepare_provider: Some(true),
+                work_done_progress_options: Default::default(),
+            })),
+            document_formatting_provider: Some(OneOf::Left(true)),
             text_document_sync: Some(lsp_types::TextDocumentSyncCapability::Kind(
                 lsp_types::TextDocumentSyncKind::INCREMENTAL,
             )),
@@ -561,9 +1101,15 @@ mod tests {
             ProviderSupport::from_capabilities(&capabilities),
             ProviderSupport {
                 completion: true,
+                trigger_characters: vec![".".into(), ":".into()],
                 hover: true,
                 definition: false,
                 code_actions: false,
+                document_symbol: true,
+                references: true,
+                rename: true,
+                prepare_rename: true,
+                formatting: true,
                 incremental_sync: true,
             }
         );
@@ -611,7 +1157,14 @@ mod tests {
             ..Default::default()
         };
         cx.update_window(window, |_, _, cx| {
-            install(&editor, handle, uri("file:///project/file.ts"), support, cx);
+            install(
+                &editor,
+                handle,
+                uri("file:///project/file.ts"),
+                &support,
+                Arc::default(),
+                cx,
+            );
             let lsp = editor.read(cx).lsp();
             assert!(
                 lsp.hover_provider.is_some(),
@@ -620,8 +1173,324 @@ mod tests {
             assert!(lsp.completion_provider.is_none());
             assert!(lsp.definition_provider.is_none());
             assert!(lsp.code_action_providers.is_empty());
+            assert_eq!(lsp.completion_menu.max_width, px(420.));
         })
         .expect("the window is open");
+    }
+
+    #[test]
+    fn extract_workspace_edits_handles_changes_and_document_changes() {
+        let a = uri("file:///project/src/a.ts");
+        let b = uri("file:///project/src/b.ts");
+        let c = uri("file:///project/src/c.ts");
+        let range = lsp_types::Range::new(
+            lsp_types::Position::new(0, 0),
+            lsp_types::Position::new(0, 3),
+        );
+        let edit_a = lsp_types::TextEdit {
+            range,
+            new_text: "alpha".into(),
+        };
+        let edit_b = lsp_types::TextEdit {
+            range,
+            new_text: "beta".into(),
+        };
+        let edit_c = lsp_types::AnnotatedTextEdit {
+            text_edit: lsp_types::TextEdit {
+                range,
+                new_text: "gamma".into(),
+            },
+            annotation_id: "ann-1".into(),
+        };
+
+        // 1. Plain `changes` map.
+        #[allow(clippy::mutable_key_type)]
+        let mut changes = HashMap::new();
+        changes.insert(a.clone(), vec![edit_a.clone()]);
+        let plain = WorkspaceEdit {
+            changes: Some(changes.clone()),
+            ..Default::default()
+        };
+        let extracted = extract_workspace_edits(&plain);
+        assert_eq!(
+            extracted.get(a.as_str()).map(|(_, edits)| edits),
+            Some(&vec![edit_a.clone()])
+        );
+
+        // 2. `DocumentChanges::Edits` with both `TextEdit` and `AnnotatedTextEdit`,
+        //    plus fallback to `changes` for an unrelated URI while deduplicating `a`.
+        let doc_edits = WorkspaceEdit {
+            changes: Some(changes),
+            document_changes: Some(DocumentChanges::Edits(vec![
+                lsp_types::TextDocumentEdit {
+                    text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: a.clone(),
+                        version: Some(1),
+                    },
+                    edits: vec![OneOf::Left(edit_b.clone())],
+                },
+                lsp_types::TextDocumentEdit {
+                    text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: c.clone(),
+                        version: None,
+                    },
+                    edits: vec![OneOf::Right(edit_c.clone())],
+                },
+            ])),
+            ..Default::default()
+        };
+        let extracted = extract_workspace_edits(&doc_edits);
+        assert_eq!(
+            extracted.get(a.as_str()).map(|(_, edits)| edits),
+            Some(&vec![edit_b.clone()]),
+            "documentChanges takes precedence over duplicate changes for the same URI"
+        );
+        assert_eq!(
+            extracted.get(c.as_str()).map(|(_, edits)| edits),
+            Some(&vec![edit_c.text_edit.clone()])
+        );
+
+        // 3. `DocumentChanges::Operations` with `Edit` operations (resource ops ignored).
+        let ops = WorkspaceEdit {
+            document_changes: Some(DocumentChanges::Operations(vec![
+                DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
+                    text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+                        uri: b.clone(),
+                        version: Some(2),
+                    },
+                    edits: vec![OneOf::Left(edit_b.clone()), OneOf::Right(edit_c.clone())],
+                }),
+            ])),
+            ..Default::default()
+        };
+        let extracted = extract_workspace_edits(&ops);
+        assert_eq!(
+            extracted.get(b.as_str()).map(|(_, edits)| edits),
+            Some(&vec![edit_b, edit_c.text_edit])
+        );
+    }
+
+    #[test]
+    fn flatten_document_symbols_handles_nested_and_flat_responses() {
+        let range = |line: u32| {
+            lsp_types::Range::new(
+                lsp_types::Position::new(line, 0),
+                lsp_types::Position::new(line, 10),
+            )
+        };
+
+        #[allow(deprecated)]
+        let nested = DocumentSymbolResponse::Nested(vec![DocumentSymbol {
+            name: "Counter".into(),
+            detail: Some("class".into()),
+            kind: lsp_types::SymbolKind::CLASS,
+            tags: None,
+            deprecated: None,
+            range: range(0),
+            selection_range: range(0),
+            children: Some(vec![DocumentSymbol {
+                name: "increment".into(),
+                detail: Some("() => void".into()),
+                kind: lsp_types::SymbolKind::METHOD,
+                tags: None,
+                deprecated: None,
+                range: range(2),
+                selection_range: range(2),
+                children: None,
+            }]),
+        }]);
+        let flat_from_nested = flatten_document_symbols(nested);
+        assert_eq!(flat_from_nested.len(), 2);
+        assert_eq!(flat_from_nested[0].name, "Counter");
+        assert_eq!(flat_from_nested[0].depth, 0);
+        assert_eq!(flat_from_nested[0].container, None);
+        assert_eq!(flat_from_nested[1].name, "increment");
+        assert_eq!(flat_from_nested[1].depth, 1);
+        assert_eq!(flat_from_nested[1].container.as_deref(), Some("Counter"));
+
+        #[allow(deprecated)]
+        let flat = DocumentSymbolResponse::Flat(vec![lsp_types::SymbolInformation {
+            name: "helper".into(),
+            kind: lsp_types::SymbolKind::FUNCTION,
+            tags: None,
+            deprecated: None,
+            location: lsp_types::Location::new(uri("file:///project/src/a.ts"), range(5)),
+            container_name: Some("module".into()),
+        }]);
+        let entries = flatten_document_symbols(flat);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "helper");
+        assert_eq!(entries[0].container.as_deref(), Some("module"));
+        assert_eq!(entries[0].depth, 0);
+        assert_eq!(entries[0].selection_range, range(5));
+    }
+
+    #[test]
+    fn cross_file_definition_preserves_target_utf16_position() {
+        let source_uri = uri("file:///project/src/short.ts");
+        let target_uri = uri("file:///project/src/long.ts");
+        // Source file is only 1 short line with an emoji surrogate pair.
+        let source_text = "let 🎉x = target();";
+        // Target file position is on line 42, column 30 — far past `source_text`.
+        let target_range = lsp_types::Range::new(
+            lsp_types::Position::new(42, 30),
+            lsp_types::Position::new(42, 36),
+        );
+        let origin_range = lsp_types::Range::new(
+            lsp_types::Position::new(0, 6), // after 🎉 (UTF-16 col 6 -> char col 5)
+            lsp_types::Position::new(0, 7),
+        );
+        let response = GotoDefinitionResponse::Link(vec![
+            LocationLink {
+                origin_selection_range: Some(origin_range),
+                target_uri: target_uri.clone(),
+                target_range,
+                target_selection_range: target_range,
+            },
+            LocationLink {
+                origin_selection_range: None,
+                target_uri: source_uri.clone(),
+                target_range: origin_range,
+                target_selection_range: origin_range,
+            },
+        ]);
+
+        let normalized = normalize_definition_response(response, &source_uri, source_text);
+        assert_eq!(normalized.len(), 2);
+
+        // Cross-file link: origin converted against source; target kept verbatim in UTF-16.
+        assert_eq!(
+            normalized[0].origin_selection_range,
+            Some(lsp_types::Range::new(
+                lsp_types::Position::new(0, 5),
+                lsp_types::Position::new(0, 6),
+            ))
+        );
+        assert_eq!(normalized[0].target_uri, target_uri);
+        assert_eq!(normalized[0].target_range, target_range);
+        assert_eq!(normalized[0].target_selection_range, target_range);
+
+        // Same-file link: target converted against source text.
+        assert_eq!(
+            normalized[1].target_selection_range,
+            lsp_types::Range::new(
+                lsp_types::Position::new(0, 5),
+                lsp_types::Position::new(0, 6),
+            )
+        );
+    }
+
+    #[test]
+    fn apply_utf16_text_edits_handles_reverse_order_and_surrogate_pairs() {
+        let text = "let 🎉foo = 1;\nlet bar = foo;\n";
+        let edits = vec![
+            // Line 0: `foo` starts after `let 🎉` (UTF-16 col 6..9).
+            lsp_types::TextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(0, 6),
+                    lsp_types::Position::new(0, 9),
+                ),
+                new_text: "renamed".into(),
+            },
+            // Line 1: `foo` at col 10..13.
+            lsp_types::TextEdit {
+                range: lsp_types::Range::new(
+                    lsp_types::Position::new(1, 10),
+                    lsp_types::Position::new(1, 13),
+                ),
+                new_text: "renamed".into(),
+            },
+        ];
+        assert_eq!(
+            apply_utf16_text_edits(text, &edits),
+            "let 🎉renamed = 1;\nlet bar = renamed;\n"
+        );
+    }
+
+    #[test]
+    fn parse_prepare_rename_handles_all_response_variants() {
+        let text = "let 🎉alpha = 1;\n";
+        let range = lsp_types::Range::new(
+            lsp_types::Position::new(0, 6),
+            lsp_types::Position::new(0, 11),
+        );
+
+        assert_eq!(
+            parse_prepare_rename(PrepareRenameResponse::Range(range), text, 0),
+            Some(RenamePreparation {
+                placeholder: "alpha".into(),
+                range,
+            })
+        );
+        assert_eq!(
+            parse_prepare_rename(
+                PrepareRenameResponse::RangeWithPlaceholder {
+                    range,
+                    placeholder: "custom".into(),
+                },
+                text,
+                0,
+            ),
+            Some(RenamePreparation {
+                placeholder: "custom".into(),
+                range,
+            })
+        );
+        let offset_inside_alpha = text.find("alpha").unwrap() + 2;
+        assert_eq!(
+            parse_prepare_rename(
+                PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: true,
+                },
+                text,
+                offset_inside_alpha,
+            ),
+            Some(RenamePreparation {
+                placeholder: "alpha".into(),
+                range,
+            })
+        );
+        assert_eq!(
+            parse_prepare_rename(
+                PrepareRenameResponse::DefaultBehavior {
+                    default_behavior: false,
+                },
+                text,
+                offset_inside_alpha,
+            ),
+            None
+        );
+    }
+
+    #[gpui_kit::test]
+    fn completion_triggers_honor_server_advertised_characters(cx: &mut gpui_kit::TestAppContext) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a test runtime");
+        let (client, _peer) = runtime.block_on(async {
+            let (client_stream, peer) = tokio::io::duplex(1024);
+            (
+                astrolith_lsp::Client::connect(client_stream, uri("file:///project"))
+                    .await
+                    .expect("an in-memory client"),
+                peer,
+            )
+        });
+        let provider = LspProvider {
+            handle: client.handle(),
+            uri: uri("file:///project/src/style.css"),
+            trigger_characters: vec![":".into(), ".".into()],
+            completions: CompletionGate::default(),
+        };
+        cx.update(|cx| {
+            assert!(provider.is_completion_trigger(0, ":", cx));
+            assert!(provider.is_completion_trigger(0, ".", cx));
+            assert!(provider.is_completion_trigger(0, "a", cx));
+            assert!(provider.is_completion_trigger(0, "_", cx));
+            assert!(!provider.is_completion_trigger(0, " ", cx));
+            assert!(!provider.is_completion_trigger(0, ";", cx));
+        });
     }
 
     #[gpui_kit::test]

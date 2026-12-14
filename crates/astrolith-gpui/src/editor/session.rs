@@ -140,6 +140,9 @@ pub(crate) struct DocumentSession {
     /// Last diagnostics version accepted for this document, so an older
     /// `publishDiagnostics` cannot overwrite a newer set.
     lsp_diagnostic_version: Option<i32>,
+    /// Latest raw server diagnostics for this document, shared with `CodeActions`
+    /// so `textDocument/codeAction` requests include live diagnostic context.
+    lsp_raw_diagnostics: Arc<Mutex<Vec<lsp_types::Diagnostic>>>,
     /// What this document's server is doing, surfaced in the status line.
     lsp_status: LspStatus,
     /// Set when a failure was already reported, so the exit that follows a
@@ -208,7 +211,7 @@ pub(crate) struct LspAttachment {
     pub handle: ClientHandle,
     pub uri: lsp_types::Uri,
     pub language: LanguageId,
-    incremental_sync: bool,
+    pub support: ProviderSupport,
 }
 
 #[derive(Default)]
@@ -588,6 +591,7 @@ impl DocumentSession {
             lsp_change: None,
             lsp_sync: Arc::default(),
             lsp_diagnostic_version: None,
+            lsp_raw_diagnostics: Arc::default(),
             lsp_status: LspStatus::Inactive,
             lsp_failure_seen: false,
             lsp_notice_pending: false,
@@ -1938,6 +1942,9 @@ impl DocumentSession {
         self.refresh_copyedit(cx);
         self.refresh_writer(cx);
         self.sync_placeholders(cx);
+        if self.source_view {
+            self.sync_lsp_change(cx);
+        }
         self.dirty = self.buffer.is_dirty();
         cx.emit(HistoryChanged);
         cx.emit(SessionChanged);
@@ -1958,6 +1965,9 @@ impl DocumentSession {
         self.externally_changed = false;
         let confirmed = self.buffer.confirm_saved(revision, persisted);
         self.dirty = self.buffer.is_dirty();
+        if confirmed {
+            self.notify_lsp_saved_text(persisted.to_owned());
+        }
         confirmed
     }
 
@@ -1970,6 +1980,9 @@ impl DocumentSession {
         self.externally_changed = false;
         let rebased = self.buffer.rebase_persisted(saved_revision, persisted);
         self.dirty = self.buffer.is_dirty();
+        if rebased {
+            self.notify_lsp_saved_text(persisted.to_owned());
+        }
         rebased
     }
 
@@ -2114,6 +2127,9 @@ impl DocumentSession {
         self.last_selection = selection_after;
         self.refresh_copyedit(cx);
         self.refresh_writer(cx);
+        if self.source_view {
+            self.sync_lsp_change(cx);
+        }
         self.dirty = self.buffer.is_dirty();
         cx.emit(SessionChanged);
         cx.notify();
@@ -2471,10 +2487,7 @@ impl DocumentSession {
                         if params.uri.as_str() == own_uri.as_str() {
                             return false;
                         }
-                        let Ok(url) = url::Url::parse(params.uri.as_str()) else {
-                            return false;
-                        };
-                        let Ok(path) = url.to_file_path() else {
+                        let Some(path) = crate::editor::lsp::path_from_uri(&params.uri) else {
                             return false;
                         };
                         let selection = params.selection.map(|range| range.start);
@@ -2485,6 +2498,7 @@ impl DocumentSession {
                     }));
             });
             self.lsp_diagnostic_version = None;
+            self.clear_raw_lsp_diagnostics();
             self.lsp_failure_seen = false;
         }
         // A replacement runtime always supplies a fresh handle, even when the
@@ -2493,7 +2507,7 @@ impl DocumentSession {
             handle,
             uri,
             language,
-            incremental_sync: support.incremental_sync,
+            support: support.clone(),
         });
         // The server's copy came from whichever session opened the document, so
         // the next flush starts from complete source instead of a guess.
@@ -2501,19 +2515,23 @@ impl DocumentSession {
             let mut sync = lock_lsp_sync(&self.lsp_sync);
             sync.generation = sync.generation.wrapping_add(1);
             sync.resync = true;
+            sync.pending = self.buffer.text_snapshot();
+            sync.sent = sync.pending.clone();
         }
         self.lsp_status = if ready {
             LspStatus::Ready
         } else {
             LspStatus::Starting
         };
-        self.install_lsp_providers(support, cx);
+        self.install_lsp_providers(&support, cx);
         cx.notify();
     }
 
     /// Record that the shared server completed its handshake.
     pub(crate) fn lsp_ready(&mut self, support: ProviderSupport, cx: &mut Context<Self>) {
-        if self.lsp.is_none() {
+        if let Some(attachment) = self.lsp.as_mut() {
+            attachment.support = support.clone();
+        } else {
             return;
         }
         self.lsp_status = LspStatus::Ready;
@@ -2522,13 +2540,13 @@ impl DocumentSession {
             self.set_lsp_notice(tr!("editor.session.lsp.ready"));
             cx.emit(SessionChanged);
         }
-        self.install_lsp_providers(support, cx);
+        self.install_lsp_providers(&support, cx);
         cx.notify();
     }
 
     /// Surface work the shared server is doing for this document.
     pub(crate) fn note_lsp_status(&mut self, status: LspStatus, cx: &mut Context<Self>) {
-        if self.lsp.is_none() || self.lsp_status == status {
+        if self.lsp_status == status {
             return;
         }
         self.lsp_status = status;
@@ -2584,7 +2602,7 @@ impl DocumentSession {
     }
 
     /// Install only the providers the server advertised in its handshake.
-    fn install_lsp_providers(&mut self, support: ProviderSupport, cx: &mut Context<Self>) {
+    fn install_lsp_providers(&mut self, support: &ProviderSupport, cx: &mut Context<Self>) {
         let Some(attachment) = self.lsp.as_ref() else {
             return;
         };
@@ -2593,9 +2611,92 @@ impl DocumentSession {
             attachment.handle.clone(),
             attachment.uri.clone(),
             support,
+            self.lsp_raw_diagnostics.clone(),
             cx,
         );
         cx.notify();
+    }
+
+    fn clear_raw_lsp_diagnostics(&self) {
+        self.lsp_raw_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    /// Flush any debounced `didChange` immediately so subsequent LSP requests
+    /// (formatting, references, rename, `didSave`) see the latest buffer text.
+    pub(crate) fn flush_lsp_changes(&self) {
+        let Some(attachment) = self.lsp.as_ref() else {
+            return;
+        };
+        let generation = {
+            let mut state = lock_lsp_sync(&self.lsp_sync);
+            let latest = self.buffer.text_snapshot();
+            if !state.resync && state.sent == latest {
+                return;
+            }
+            state.generation = state.generation.wrapping_add(1);
+            state.pending = latest;
+            state.generation
+        };
+        flush_lsp_sync(
+            &self.lsp_sync,
+            generation,
+            attachment.handle.clone(),
+            attachment.uri.clone(),
+            attachment.support.incremental_sync,
+        );
+    }
+
+    /// Send `textDocument/didSave` with the persisted source text when attached.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn notify_lsp_saved(&self, _cx: &App) {
+        self.notify_lsp_saved_text(self.buffer.current_text().to_owned());
+    }
+
+    fn notify_lsp_saved_text(&self, text: String) {
+        let Some(attachment) = self.lsp.as_ref() else {
+            return;
+        };
+        self.flush_lsp_changes();
+        attachment.handle.save(attachment.uri.clone(), Some(text));
+    }
+
+    /// Indentation settings `(tab_size, insert_spaces)` for LSP formatting.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn source_indentation(&self) -> (u32, bool) {
+        (self.source_tab_size as u32, !self.source_hard_tabs)
+    }
+
+    /// Apply UTF-16 LSP text edits atomically as one undo transaction.
+    ///
+    /// Returns whether the document text changed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn apply_lsp_text_edits(
+        &mut self,
+        edits: &[lsp_types::TextEdit],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        let _ = self.patch_complete_with_selection(window, cx, |source, selection| {
+            let updated = crate::editor::lsp::apply_utf16_text_edits(source, edits);
+            if updated == source {
+                return Err(String::new());
+            }
+            changed = true;
+            let caret = selection.start.min(updated.len());
+            let mut clamped = caret;
+            while clamped > 0 && !updated.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            Ok((updated, Some(clamped..clamped)))
+        });
+        changed
     }
 
     /// Drop this document's attachment without ending the project's server.
@@ -2611,6 +2712,7 @@ impl DocumentSession {
             sync.generation = sync.generation.wrapping_add(1);
         }
         self.lsp_diagnostic_version = None;
+        self.clear_raw_lsp_diagnostics();
         self.lsp_failure_seen = false;
         self.lsp_status = LspStatus::Inactive;
         if let Some((_, collection)) = self.overview_diagnostics.take() {
@@ -2637,15 +2739,17 @@ impl DocumentSession {
     }
 
     /// Apply one publish the workspace routed here by its document URI.
+    ///
+    /// Returns `true` when the publish was accepted for this document.
     pub(crate) fn apply_lsp_diagnostics(
         &mut self,
         uri: lsp_types::Uri,
         version: Option<i32>,
         diagnostics: Vec<lsp_types::Diagnostic>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(attachment) = self.lsp.as_ref() else {
-            return;
+            return false;
         };
         if !crate::editor::lsp::accepts_diagnostics(
             &attachment.uri,
@@ -2658,11 +2762,16 @@ impl DocumentSession {
                 ?version,
                 "dropping diagnostics for another document or an older version"
             );
-            return;
+            return false;
         }
         self.lsp_diagnostic_version = version;
+        *self
+            .lsp_raw_diagnostics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = diagnostics.clone();
         crate::editor::lsp::apply_diagnostics(&self.editor, &diagnostics, cx);
         self.sync_overview_diagnostics(cx);
+        true
     }
 
     fn sync_overview_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -2708,7 +2817,7 @@ impl DocumentSession {
         self.overview_diagnostics = Some((editor_id, collection));
     }
 
-    /// Focus this document at a language-server selection.
+    /// Focus this document at a UTF-16 language-server position.
     pub(crate) fn reveal_source_position(
         &mut self,
         selection: Option<lsp_types::Position>,
@@ -2721,15 +2830,29 @@ impl DocumentSession {
         if !self.source_view {
             self.set_source_view(true, window, cx);
         }
-        // Provider responses are converted to the editor's character-based
-        // coordinates at the protocol boundary, so this is already a character
-        // position, not a UTF-16 one.
         let text = self.buffer.current_text();
-        let offset = astrolith_lsp::char_position_to_offset(text, selection).min(text.len());
+        let converted = astrolith_lsp::utf16_position_to_char(text, selection);
+        let max_line = self.line_count(cx).saturating_sub(1) as u32;
+        let line = converted.line.min(max_line);
+        let max_col = {
+            let rope = self.editor.read(cx).text();
+            let slice = rope.slice_line(line as usize);
+            let mut chars = slice.len_chars();
+            if chars > 0
+                && slice.len() > 0
+                && slice.is_char_boundary(slice.len() - 1)
+                && slice.char(slice.len() - 1) == '\r'
+            {
+                chars -= 1;
+            }
+            chars as u32
+        };
+        let target = Position::new(line, converted.character.min(max_col));
         self.editor.update(cx, |editor, cx| {
-            editor.set_selected_range(offset..offset, cx);
+            editor.unfold_at(target, cx);
+            editor.set_cursor_position(target, window, cx);
         });
-        self.last_selection = offset..offset;
+        self.last_selection = self.current_source_selection(cx);
         cx.notify();
     }
 
@@ -2744,7 +2867,7 @@ impl DocumentSession {
         };
         let handle = attachment.handle.clone();
         let uri = attachment.uri.clone();
-        let incremental = attachment.incremental_sync;
+        let incremental = attachment.support.incremental_sync;
         let generation = {
             let mut state = lock_lsp_sync(&self.lsp_sync);
             state.generation = state.generation.wrapping_add(1);

@@ -89,6 +89,8 @@ mod watch;
 use entry_operations::DialogSubmit;
 use entry_operations::PendingCreate;
 use lsp::LspRegistry;
+#[allow(unused_imports)]
+pub(crate) use lsp::WorkspaceDiagnostic;
 use watch::ServiceWatcher;
 
 use save::PendingAfterSave;
@@ -2405,19 +2407,30 @@ impl ProjectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Ok(path) = event.path.canonicalize() else {
-            tracing::info!(path = %event.path.display(), "definition target is gone");
+        self.open_location(event.path, event.selection, window, cx);
+    }
+
+    /// Open `path` in Build mode and move the cursor to a UTF-16 LSP position.
+    pub(crate) fn open_location(
+        &mut self,
+        path: PathBuf,
+        position: Option<lsp_types::Position>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(canonical) = path.canonicalize() else {
+            tracing::info!(path = %path.display(), "location target is gone");
             return;
         };
-        if let Some(session) = self.sessions.get(&path).cloned() {
-            self.activate_session(&path, window, cx);
+        if let Some(session) = self.sessions.get(&canonical).cloned() {
+            self.activate_session(&canonical, window, cx);
             session.update(cx, |session, cx| {
-                session.reveal_source_position(event.selection, window, cx)
+                session.reveal_source_position(position, window, cx)
             });
             return;
         }
-        self.pending_reveal = Some((path.clone(), event.selection));
-        self.open_browser_path(path, window, cx);
+        self.pending_reveal = Some((canonical.clone(), position));
+        self.open_browser_path(canonical, window, cx);
     }
 
     /// Apply a pending definition selection once its file is loaded.
@@ -3116,7 +3129,7 @@ impl ProjectWorkspace {
         tracing::debug!(path = %path.display(), "closing a retained document");
         if let Some(session) = self.sessions.get(path).cloned() {
             // The server keeps running; only this document leaves it.
-            self.detach_lsp_document(session, cx);
+            self.detach_lsp_document(path, session, cx);
         }
         let removed_index = self.tab_order.iter().position(|retained| retained == path);
         self.save_coordinator.forget(path);
