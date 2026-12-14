@@ -51,7 +51,7 @@ use crate::{
     discovery::ServerSpec,
     framing::{self, FrameReader},
     language::LanguageId,
-    position::{offset_to_position, position_to_offset},
+    position::{offset_to_position, utf16_range_to_byte_range},
 };
 
 #[derive(Debug)]
@@ -117,6 +117,10 @@ enum Command {
         uri: Uri,
         version: i32,
         changes: Vec<TextDocumentContentChangeEvent>,
+    },
+    Save {
+        uri: Uri,
+        text: Option<String>,
     },
     Close {
         uri: Uri,
@@ -201,13 +205,14 @@ pub fn uri_from_path(path: &std::path::Path) -> Result<Uri, ClientError> {
 }
 
 /// How to start one server process.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SpawnSpec {
     pub command: PathBuf,
     pub args: Vec<OsString>,
     pub root: PathBuf,
     pub language: LanguageId,
     pub server_id: &'static str,
+    pub initialization_options: Option<Value>,
 }
 
 impl From<ServerSpec> for SpawnSpec {
@@ -218,6 +223,7 @@ impl From<ServerSpec> for SpawnSpec {
             root: spec.root,
             language: spec.language,
             server_id: spec.server_id,
+            initialization_options: spec.initialization_options,
         }
     }
 }
@@ -287,6 +293,10 @@ impl ClientHandle {
             version,
             changes,
         });
+    }
+
+    pub fn save(&self, uri: Uri, text: Option<String>) {
+        let _ = self.commands.send(Command::Save { uri, text });
     }
 
     pub fn close(&self, uri: Uri) {
@@ -398,6 +408,7 @@ impl Client {
             stdout,
             Some(child),
             root_uri,
+            spec.initialization_options,
             DEFAULT_REQUEST_TIMEOUT,
         ))
     }
@@ -407,19 +418,27 @@ impl Client {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::connect_with_budget(stream, root_uri, DEFAULT_REQUEST_TIMEOUT).await
+        Self::connect_with_budget(stream, root_uri, None, DEFAULT_REQUEST_TIMEOUT).await
     }
 
     async fn connect_with_budget<S>(
         stream: S,
         root_uri: Uri,
+        initialization_options: Option<Value>,
         request_timeout: Duration,
     ) -> Result<Self, ClientError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (reader, writer) = tokio::io::split(stream);
-        Ok(Self::start(writer, reader, None, root_uri, request_timeout))
+        Ok(Self::start(
+            writer,
+            reader,
+            None,
+            root_uri,
+            initialization_options,
+            request_timeout,
+        ))
     }
 
     fn start<R, W>(
@@ -427,6 +446,7 @@ impl Client {
         reader: R,
         child: Option<Child>,
         root_uri: Uri,
+        initialization_options: Option<Value>,
         request_timeout: Duration,
     ) -> Self
     where
@@ -442,13 +462,14 @@ impl Client {
             version,
             requests: requests.clone(),
         };
+        let initialize = initialize_params(&root_uri, initialization_options.as_ref());
         let actor = tokio::spawn(run(
             reader,
             writer,
             child,
             command_receiver,
             event_sender,
-            root_uri,
+            initialize,
             requests,
         ));
         let abort = AbortOnDrop(actor.abort_handle());
@@ -634,7 +655,7 @@ async fn run<R, W>(
     mut child: Option<Child>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<Event>,
-    root_uri: Uri,
+    initialize: Value,
     requests: Requests,
 ) where
     R: AsyncRead + Unpin + Send + 'static,
@@ -644,7 +665,7 @@ async fn run<R, W>(
     tokio::spawn(read_loop(reader, incoming_sender));
 
     let mut connection = Connection::new(writer, requests);
-    match handshake(&mut connection, &mut incoming, &events, &root_uri).await {
+    match handshake(&mut connection, &mut incoming, &events, initialize).await {
         Ok(capabilities) => {
             let _ = events.send(Event::Ready(Box::new(capabilities)));
             serve(&mut connection, &mut incoming, &mut commands, &events).await;
@@ -701,7 +722,7 @@ where
     }
 }
 
-fn initialize_params(root_uri: &Uri) -> Value {
+fn initialize_params(root_uri: &Uri, initialization_options: Option<&Value>) -> Value {
     let name = root_uri
         .as_str()
         .split('/')
@@ -721,7 +742,7 @@ fn initialize_params(root_uri: &Uri) -> Value {
             "textDocument": {
                 "synchronization": {
                     "dynamicRegistration": false,
-                    "didSave": false,
+                    "didSave": true,
                     "willSave": false,
                     "willSaveWaitUntil": false
                 },
@@ -744,6 +765,20 @@ fn initialize_params(root_uri: &Uri) -> Value {
                     "dynamicRegistration": false,
                     "linkSupport": true
                 },
+                "references": {
+                    "dynamicRegistration": false
+                },
+                "documentSymbol": {
+                    "dynamicRegistration": false,
+                    "hierarchicalDocumentSymbolSupport": true
+                },
+                "rename": {
+                    "dynamicRegistration": false,
+                    "prepareSupport": true
+                },
+                "formatting": {
+                    "dynamicRegistration": false
+                },
                 "codeAction": {
                     "dynamicRegistration": false,
                     "codeActionLiteralSupport": {
@@ -762,7 +797,10 @@ fn initialize_params(root_uri: &Uri) -> Value {
             "workspace": {
                 "workspaceFolders": true,
                 "configuration": true,
-                "applyEdit": true
+                "applyEdit": true,
+                "workspaceEdit": {
+                    "documentChanges": true
+                }
             },
             "window": {
                 "workDoneProgress": true,
@@ -770,7 +808,7 @@ fn initialize_params(root_uri: &Uri) -> Value {
                 "showDocument": {"support": true}
             }
         },
-        "initializationOptions": null,
+        "initializationOptions": initialization_options,
         "trace": "off"
     })
 }
@@ -779,13 +817,13 @@ async fn handshake(
     connection: &mut Connection<impl AsyncWrite + Unpin>,
     incoming: &mut mpsc::UnboundedReceiver<Incoming>,
     events: &mpsc::UnboundedSender<Event>,
-    root_uri: &Uri,
+    initialize: Value,
 ) -> Result<ServerCapabilities, ClientError> {
     let (sender, mut receiver) = oneshot::channel();
     connection
         .send_request(
             "initialize",
-            initialize_params(root_uri),
+            initialize,
             Pending::Request {
                 method: "initialize".into(),
                 response: sender,
@@ -921,6 +959,20 @@ async fn handle_command(
                         "contentChanges": changes,
                     }),
                 )
+                .await
+        }
+        Command::Save { uri, text } => {
+            let params = match text {
+                Some(text) => json!({
+                    "textDocument": {"uri": uri.as_str()},
+                    "text": text,
+                }),
+                None => json!({
+                    "textDocument": {"uri": uri.as_str()},
+                }),
+            };
+            connection
+                .send_notification(methods::DID_SAVE, params)
                 .await
         }
         Command::Close { uri } => {
@@ -1088,41 +1140,106 @@ pub fn definition_params(uri: &Uri, text: &str, offset: usize) -> Value {
 }
 
 pub fn code_action_params(uri: &Uri, text: &str, range: std::ops::Range<usize>) -> Value {
+    code_action_params_with_diagnostics(uri, text, range, &[])
+}
+
+pub fn code_action_params_with_diagnostics(
+    uri: &Uri,
+    text: &str,
+    range: std::ops::Range<usize>,
+    diagnostics: &[Diagnostic],
+) -> Value {
     let start = offset_to_position(text, range.start);
     let end = offset_to_position(text, range.end);
+    let (req_start, req_end) = if start <= end {
+        (start, end)
+    } else {
+        (end, start)
+    };
+    let intersecting: Vec<&Diagnostic> = diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            let (diag_start, diag_end) = if diagnostic.range.start <= diagnostic.range.end {
+                (diagnostic.range.start, diagnostic.range.end)
+            } else {
+                (diagnostic.range.end, diagnostic.range.start)
+            };
+            diag_start <= req_end && req_start <= diag_end
+        })
+        .collect();
     json!({
         "textDocument": {"uri": uri.as_str()},
         "range": {
             "start": {"line": start.line, "character": start.character},
             "end": {"line": end.line, "character": end.character},
         },
-        "context": {"diagnostics": []},
+        "context": {"diagnostics": intersecting},
+    })
+}
+
+pub fn document_symbol_params(uri: &Uri) -> Value {
+    json!({
+        "textDocument": {"uri": uri.as_str()},
+    })
+}
+
+pub fn references_params(uri: &Uri, text: &str, offset: usize, include_declaration: bool) -> Value {
+    let position = offset_to_position(text, offset);
+    json!({
+        "textDocument": {"uri": uri.as_str()},
+        "position": {"line": position.line, "character": position.character},
+        "context": {"includeDeclaration": include_declaration},
+    })
+}
+
+pub fn prepare_rename_params(uri: &Uri, text: &str, offset: usize) -> Value {
+    hover_params(uri, text, offset)
+}
+
+pub fn rename_params(uri: &Uri, text: &str, offset: usize, new_name: &str) -> Value {
+    let position = offset_to_position(text, offset);
+    json!({
+        "textDocument": {"uri": uri.as_str()},
+        "position": {"line": position.line, "character": position.character},
+        "newName": new_name,
+    })
+}
+
+pub fn formatting_params(uri: &Uri, tab_size: u32, insert_spaces: bool) -> Value {
+    json!({
+        "textDocument": {"uri": uri.as_str()},
+        "options": {
+            "tabSize": tab_size,
+            "insertSpaces": insert_spaces,
+        },
     })
 }
 
 /// Offsets of an LSP range in this editor's bytes.
 pub fn range_offsets(text: &str, range: lsp_types::Range) -> std::ops::Range<usize> {
-    let start = position_to_offset(
-        text,
-        lsp_types::Position::new(range.start.line, range.start.character),
-    );
-    let end = position_to_offset(
-        text,
-        lsp_types::Position::new(range.end.line, range.end.character),
-    );
-    start..end.max(start)
+    utf16_range_to_byte_range(text, range)
 }
 
-/// Request method names kept in one place so providers and tests agree.
+/// Request and notification method names kept in one place so providers and tests agree.
 pub mod methods {
-    use lsp_types::request::{
-        CodeActionRequest, Completion, GotoDefinition, HoverRequest, Request as _, Shutdown,
+    use lsp_types::{
+        notification::{DidSaveTextDocument, Notification as _},
+        request::{
+            CodeActionRequest, Completion, DocumentSymbolRequest, Formatting, GotoDefinition,
+            HoverRequest, PrepareRenameRequest, References, Rename, Request as _, Shutdown,
+        },
     };
 
+    pub const DID_SAVE: &str = DidSaveTextDocument::METHOD;
     pub const COMPLETION: &str = Completion::METHOD;
     pub const HOVER: &str = HoverRequest::METHOD;
     pub const DEFINITION: &str = GotoDefinition::METHOD;
     pub const CODE_ACTION: &str = CodeActionRequest::METHOD;
+    pub const DOCUMENT_SYMBOL: &str = DocumentSymbolRequest::METHOD;
+    pub const REFERENCES: &str = References::METHOD;
+    pub const PREPARE_RENAME: &str = PrepareRenameRequest::METHOD;
+    pub const RENAME: &str = Rename::METHOD;
+    pub const FORMATTING: &str = Formatting::METHOD;
     pub const SHUTDOWN: &str = Shutdown::METHOD;
 }
 
@@ -1548,9 +1665,10 @@ mod tests {
     async fn reaps_requests_whose_caller_went_away() {
         let budget = Duration::from_millis(60);
         let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
-        let mut client = Client::connect_with_budget(client_stream, uri("file:///tmp/p"), budget)
-            .await
-            .unwrap();
+        let mut client =
+            Client::connect_with_budget(client_stream, uri("file:///tmp/p"), None, budget)
+                .await
+                .unwrap();
         let handle = client.handle();
         let server = tokio::spawn(async move {
             let mut buffer = Vec::new();
@@ -1628,5 +1746,176 @@ mod tests {
             uri_from_path(&missing).unwrap().as_str(),
             url::Url::from_file_path(&missing).unwrap().as_str()
         );
+    }
+
+    #[test]
+    fn builds_ide_request_params_and_filters_code_action_diagnostics() {
+        assert_eq!(methods::DID_SAVE, "textDocument/didSave");
+        assert_eq!(methods::DOCUMENT_SYMBOL, "textDocument/documentSymbol");
+        assert_eq!(methods::REFERENCES, "textDocument/references");
+        assert_eq!(methods::PREPARE_RENAME, "textDocument/prepareRename");
+        assert_eq!(methods::RENAME, "textDocument/rename");
+        assert_eq!(methods::FORMATTING, "textDocument/formatting");
+
+        let document = uri("file:///tmp/page.astro");
+        let text = "let 🎉x = 1;\nconst y = x + 2;\n";
+        let x_offset = "let 🎉".len();
+
+        let symbols = document_symbol_params(&document);
+        assert_eq!(symbols, json!({"textDocument": {"uri": document.as_str()}}));
+
+        let refs = references_params(&document, text, x_offset, true);
+        assert_eq!(
+            refs,
+            json!({
+                "textDocument": {"uri": document.as_str()},
+                "position": {"line": 0, "character": 6},
+                "context": {"includeDeclaration": true},
+            })
+        );
+
+        let refs_without_decl = references_params(&document, text, x_offset, false);
+        assert_eq!(refs_without_decl["context"]["includeDeclaration"], false);
+
+        let prepare = prepare_rename_params(&document, text, x_offset);
+        assert_eq!(
+            prepare,
+            json!({
+                "textDocument": {"uri": document.as_str()},
+                "position": {"line": 0, "character": 6},
+            })
+        );
+
+        let rename = rename_params(&document, text, x_offset, "renamed");
+        assert_eq!(
+            rename,
+            json!({
+                "textDocument": {"uri": document.as_str()},
+                "position": {"line": 0, "character": 6},
+                "newName": "renamed",
+            })
+        );
+
+        let format = formatting_params(&document, 2, true);
+        assert_eq!(
+            format,
+            json!({
+                "textDocument": {"uri": document.as_str()},
+                "options": {"tabSize": 2, "insertSpaces": true},
+            })
+        );
+
+        let diagnostic_before = Diagnostic {
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(0, 0),
+                lsp_types::Position::new(0, 3),
+            ),
+            message: "before".into(),
+            ..Default::default()
+        };
+        let diagnostic_overlapping = Diagnostic {
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(0, 4),
+                lsp_types::Position::new(0, 7),
+            ),
+            message: "overlapping".into(),
+            ..Default::default()
+        };
+        let diagnostic_after = Diagnostic {
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(1, 0),
+                lsp_types::Position::new(1, 5),
+            ),
+            message: "after".into(),
+            ..Default::default()
+        };
+        let diagnostics = [diagnostic_before, diagnostic_overlapping, diagnostic_after];
+
+        // Cursor right at `x` (UTF-16 column 6) intersects [4..7] only.
+        let cursor_action =
+            code_action_params_with_diagnostics(&document, text, x_offset..x_offset, &diagnostics);
+        let sent = cursor_action["context"]["diagnostics"].as_array().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["message"], "overlapping");
+
+        let default_action = code_action_params(&document, text, x_offset..x_offset);
+        assert_eq!(default_action["context"]["diagnostics"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn advertises_ide_capabilities_passes_init_options_and_sends_did_save() {
+        let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let root = uri("file:///tmp/astrolith-project");
+        let init_options =
+            json!({"typescript": {"tsdk": "/tmp/astrolith-project/node_modules/typescript/lib"}});
+        let mut client = Client::connect_with_budget(
+            client_stream,
+            root,
+            Some(init_options.clone()),
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let handle = client.handle();
+        let doc = uri("file:///tmp/astrolith-project/src/pages/index.astro");
+        let doc_for_server = doc.clone();
+
+        let server = tokio::spawn(async move {
+            let mut buffer = Vec::new();
+            let initialize = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(initialize["method"], "initialize");
+            assert_eq!(initialize["params"]["initializationOptions"], init_options);
+            let caps = &initialize["params"]["capabilities"];
+            assert_eq!(caps["textDocument"]["synchronization"]["didSave"], true);
+            assert!(caps["textDocument"]["documentSymbol"].is_object());
+            assert!(caps["textDocument"]["references"].is_object());
+            assert_eq!(caps["textDocument"]["rename"]["prepareSupport"], true);
+            assert!(caps["textDocument"]["formatting"].is_object());
+            assert_eq!(caps["workspace"]["workspaceEdit"]["documentChanges"], true);
+
+            write_frame(
+                &mut server_stream,
+                json!({"jsonrpc": "2.0", "id": initialize["id"], "result": {"capabilities": {}}}),
+            )
+            .await;
+            let initialized = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(initialized["method"], "initialized");
+
+            let save_without_text = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(save_without_text["method"], methods::DID_SAVE);
+            assert_eq!(
+                save_without_text["params"],
+                json!({"textDocument": {"uri": doc_for_server.as_str()}})
+            );
+
+            let save_with_text = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(save_with_text["method"], methods::DID_SAVE);
+            assert_eq!(
+                save_with_text["params"],
+                json!({
+                    "textDocument": {"uri": doc_for_server.as_str()},
+                    "text": "<h1>Saved</h1>",
+                })
+            );
+
+            let shutdown = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(shutdown["method"], "shutdown");
+            write_frame(
+                &mut server_stream,
+                json!({"jsonrpc": "2.0", "id": shutdown["id"], "result": null}),
+            )
+            .await;
+            let exit = read_frame(&mut server_stream, &mut buffer).await;
+            assert_eq!(exit["method"], "exit");
+        });
+
+        assert!(matches!(
+            client.next_event().await.unwrap(),
+            Event::Ready(_)
+        ));
+        handle.save(doc.clone(), None);
+        handle.save(doc, Some("<h1>Saved</h1>".into()));
+        handle.shutdown();
+        server.await.unwrap();
     }
 }

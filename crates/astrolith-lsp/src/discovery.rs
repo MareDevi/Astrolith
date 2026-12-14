@@ -10,10 +10,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use serde_json::{Value, json};
+
 use crate::language::LanguageId;
 
 /// A resolved server command ready to spawn for one project.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ServerSpec {
     /// Stable server identity reported in logs.
     pub server_id: &'static str,
@@ -25,6 +27,8 @@ pub struct ServerSpec {
     pub root: PathBuf,
     /// Language this server was resolved for.
     pub language: LanguageId,
+    /// Optional server-specific `initializationOptions` sent during `initialize`.
+    pub initialization_options: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +110,13 @@ fn spec(
     root: PathBuf,
     language: LanguageId,
 ) -> ServerSpec {
+    let initialization_options = if id == "astro" {
+        find_typescript_sdk(&root)
+            .map(|tsdk| json!({ "typescript": { "tsdk": tsdk.to_string_lossy() } }))
+    } else {
+        None
+    };
+
     #[cfg(windows)]
     {
         let is_script = command
@@ -123,6 +134,7 @@ fn spec(
                 args: resolved,
                 root,
                 language,
+                initialization_options,
             };
         }
     }
@@ -132,7 +144,21 @@ fn spec(
         args: args.iter().map(OsString::from).collect(),
         root,
         language,
+        initialization_options,
     }
+}
+
+/// Find the TypeScript SDK directory (`node_modules/typescript/lib`) in `root`
+/// or an ancestor workspace directory.
+fn find_typescript_sdk(root: &Path) -> Option<PathBuf> {
+    root.ancestors()
+        .map(|directory| {
+            directory
+                .join("node_modules")
+                .join("typescript")
+                .join("lib")
+        })
+        .find(|candidate| candidate.is_dir())
 }
 
 /// Look for an executable in one `node_modules/.bin` directory.
@@ -223,6 +249,50 @@ mod tests {
         assert_eq!(spec.command, bin);
         assert_eq!(spec.args, [OsString::from("--stdio")]);
         assert_eq!(spec.root, project.path().canonicalize().unwrap());
+        assert_eq!(spec.initialization_options, None);
+    }
+
+    #[test]
+    fn populates_astro_tsdk_from_project_or_ancestor_node_modules() {
+        let workspace = tempfile::tempdir().unwrap();
+        let bin = workspace.path().join("node_modules/.bin/astro-ls");
+        executable(&bin);
+        let hoisted_tsdk = workspace.path().join("node_modules/typescript/lib");
+        fs::create_dir_all(&hoisted_tsdk).unwrap();
+
+        let project = workspace.path().join("apps/site");
+        fs::create_dir_all(&project).unwrap();
+
+        let spec = discover(&project, LanguageId::Astro).unwrap();
+        let expected_hoisted = hoisted_tsdk.canonicalize().unwrap();
+        assert_eq!(
+            spec.initialization_options,
+            Some(json!({
+                "typescript": {
+                    "tsdk": expected_hoisted.to_string_lossy(),
+                }
+            }))
+        );
+
+        let local_tsdk = project.join("node_modules/typescript/lib");
+        fs::create_dir_all(&local_tsdk).unwrap();
+        let spec = discover(&project, LanguageId::Astro).unwrap();
+        let expected_local = local_tsdk.canonicalize().unwrap();
+        assert_eq!(
+            spec.initialization_options,
+            Some(json!({
+                "typescript": {
+                    "tsdk": expected_local.to_string_lossy(),
+                }
+            }))
+        );
+
+        let ts_bin = workspace
+            .path()
+            .join("node_modules/.bin/typescript-language-server");
+        executable(&ts_bin);
+        let ts_spec = discover(&project, LanguageId::TypeScript).unwrap();
+        assert_eq!(ts_spec.initialization_options, None);
     }
 
     #[test]

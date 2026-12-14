@@ -18,12 +18,14 @@ pub mod position;
 
 pub use client::{
     Client, ClientError, ClientHandle, DEFAULT_REQUEST_TIMEOUT, Event, SpawnSpec,
-    code_action_params, completion_params, definition_params, hover_params, methods, range_offsets,
-    uri_from_path,
+    code_action_params, code_action_params_with_diagnostics, completion_params, definition_params,
+    document_symbol_params, formatting_params, hover_params, methods, prepare_rename_params,
+    range_offsets, references_params, rename_params, uri_from_path,
 };
 pub use discovery::{DiscoveryError, ServerSpec, discover};
 pub use language::{LanguageId, ServerDef};
 pub use position::{
     char_position_to_offset, char_position_to_utf16, convert_positions, offset_to_position,
-    position_to_offset, utf16_position_to_char,
+    position_to_offset, utf16_position_to_char, utf16_range_to_byte_range,
+    utf16_range_to_char_range,
 };

@@ -5,13 +5,28 @@
 //! crossing into the UI must be converted, or ranges drift after an emoji or
 //! another non-BMP character.
 
-use lsp_types::Position;
+use lsp_types::{Position, Range};
 
 /// Convert an LSP UTF-16 position into this editor's character-based position.
 pub fn utf16_position_to_char(text: &str, position: Position) -> Position {
     let line = line_slice(text, position.line);
     let character = utf16_column_to_char(line, position.character);
     Position::new(position.line, character)
+}
+
+/// Convert an LSP UTF-16 range into this editor's character-based range.
+pub fn utf16_range_to_char_range(text: &str, range: Range) -> Range {
+    Range::new(
+        utf16_position_to_char(text, range.start),
+        utf16_position_to_char(text, range.end),
+    )
+}
+
+/// Convert an LSP UTF-16 range into a clamped byte range in `text`.
+pub fn utf16_range_to_byte_range(text: &str, range: Range) -> std::ops::Range<usize> {
+    let start = position_to_offset(text, range.start);
+    let end = position_to_offset(text, range.end);
+    start..end.max(start)
 }
 
 /// Convert this editor's character-based position into an LSP UTF-16 position.
@@ -183,6 +198,37 @@ mod tests {
         assert!(!TEXT.is_char_boundary(offset));
         let position = offset_to_position(TEXT, offset);
         assert_eq!(position_to_offset(TEXT, position), TEXT.find('🎉').unwrap());
+    }
+
+    #[test]
+    fn converts_utf16_ranges_with_multibyte_and_surrogate_pairs() {
+        // Line 0: "let a = 1;"
+        // Line 1: "let 🎉x = \"中\";" — 🎉 is 4 UTF-8 bytes / 2 UTF-16 units; 中 is 3 UTF-8 bytes / 1 UTF-16 unit.
+        // Line 2: "end"
+        let emoji_and_x = Range::new(Position::new(1, 4), Position::new(1, 7));
+        assert_eq!(
+            utf16_range_to_char_range(TEXT, emoji_and_x),
+            Range::new(Position::new(1, 4), Position::new(1, 6))
+        );
+        let bytes = utf16_range_to_byte_range(TEXT, emoji_and_x);
+        assert_eq!(&TEXT[bytes], "🎉x");
+
+        let cjk_string = Range::new(Position::new(1, 10), Position::new(1, 13));
+        assert_eq!(
+            utf16_range_to_char_range(TEXT, cjk_string),
+            Range::new(Position::new(1, 9), Position::new(1, 12))
+        );
+        let bytes = utf16_range_to_byte_range(TEXT, cjk_string);
+        assert_eq!(&TEXT[bytes], "\"中\"");
+
+        let cross_line = Range::new(Position::new(1, 6), Position::new(2, 3));
+        let bytes = utf16_range_to_byte_range(TEXT, cross_line);
+        assert_eq!(&TEXT[bytes], "x = \"中\";\nend");
+
+        let inverted = Range::new(Position::new(1, 7), Position::new(1, 4));
+        let bytes = utf16_range_to_byte_range(TEXT, inverted);
+        assert!(bytes.is_empty());
+        assert_eq!(bytes.start, position_to_offset(TEXT, Position::new(1, 7)));
     }
 }
 

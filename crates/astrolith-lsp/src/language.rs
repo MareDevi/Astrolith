@@ -83,6 +83,13 @@ impl LanguageId {
         }
     }
 
+    /// Stable server process identity for deduplicating runtimes across
+    /// languages that share one language server (for example TypeScript,
+    /// TSX, JavaScript, and JSX).
+    pub fn server_id(self) -> Option<&'static str> {
+        self.server().map(|server| server.id)
+    }
+
     /// The installed server that serves this language, if any.
     ///
     /// Markdown has no bundled server: Astro projects write prose, and the
@@ -189,5 +196,27 @@ mod tests {
             assert_eq!(server.args, ["--stdio"]);
         }
         assert!(LanguageId::Markdown.server().is_none());
+    }
+
+    #[test]
+    fn groups_languages_by_server_id() {
+        assert_eq!(LanguageId::Astro.server_id(), Some("astro"));
+        for language in [
+            LanguageId::TypeScript,
+            LanguageId::TypeScriptReact,
+            LanguageId::JavaScript,
+            LanguageId::JavaScriptReact,
+        ] {
+            assert_eq!(language.server_id(), Some("typescript"));
+        }
+        assert_eq!(LanguageId::Json.server_id(), Some("json"));
+        assert_eq!(LanguageId::Jsonc.server_id(), Some("json"));
+        assert_eq!(LanguageId::Css.server_id(), Some("css"));
+        assert_eq!(LanguageId::Scss.server_id(), Some("css"));
+        assert_eq!(LanguageId::Less.server_id(), Some("css"));
+        assert_eq!(LanguageId::Html.server_id(), Some("html"));
+        assert_eq!(LanguageId::Svelte.server_id(), Some("svelte"));
+        assert_eq!(LanguageId::Vue.server_id(), Some("vue"));
+        assert_eq!(LanguageId::Markdown.server_id(), None);
     }
 }
