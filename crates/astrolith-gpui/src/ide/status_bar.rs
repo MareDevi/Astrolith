@@ -4,9 +4,10 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme, Selectable, Sizable, StyledExt,
+    ActiveTheme, Disableable, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
+    spinner::Spinner,
     status_bar::StatusBar,
 };
 use gpui_kit::{
@@ -39,6 +40,7 @@ pub(crate) struct BuildStatusBarActions {
     pub on_toggle_git: StatusAction,
     pub on_toggle_problems: StatusAction,
     pub on_restart_lsp: StatusAction,
+    pub on_install_lsp: StatusAction,
     pub on_dismiss_status: StatusAction,
     pub on_go_to_line: StatusAction,
     pub on_set_indentation: IndentationAction,
@@ -122,47 +124,93 @@ pub(crate) fn render_build_status_bar(
     // Left: LSP status (when a Build buffer is open)
     if data.editor.is_some() {
         let server_prefix = data.lsp_server_id.unwrap_or("LSP");
-        let (status_text, tooltip_text, tone_color) = match &data.lsp_status {
-            LspStatus::Ready => (
-                format!("{server_prefix}: {}", tr!("shell.ide.lsp_ready")),
-                tr!("shell.ide.lsp_restart_hint"),
-                cx.theme().muted_foreground,
-            ),
-            LspStatus::Starting => (
-                format!("{server_prefix}: {}", tr!("shell.ide.lsp_starting")),
-                tr!("shell.ide.lsp_restart_hint"),
-                cx.theme().muted_foreground,
-            ),
-            LspStatus::Failed(reason) => (
-                format!("{server_prefix}: {}", tr!("shell.ide.lsp_failed")),
-                format!("{reason} — {}", tr!("shell.ide.lsp_restart_hint")),
-                cx.theme().danger,
-            ),
-            LspStatus::Exited(_) => (
-                format!("{server_prefix}: {}", tr!("shell.ide.lsp_offline")),
-                tr!("shell.ide.lsp_restart_hint"),
-                cx.theme().warning,
-            ),
-            LspStatus::Inactive => (
-                format!("{server_prefix}: {}", tr!("shell.ide.lsp_offline")),
-                tr!("shell.ide.lsp_restart_hint"),
-                cx.theme().muted_foreground,
-            ),
-        };
-        let on_restart_lsp = actions.on_restart_lsp.clone();
-        bar = bar.left(
-            Button::new("status-bar-lsp")
-                .xsmall()
-                .ghost()
-                .tooltip(SharedString::from(tooltip_text))
-                .on_click(move |_, window, cx| on_restart_lsp(window, cx))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(tone_color)
-                        .child(SharedString::from(status_text)),
-                ),
-        );
+        match &data.lsp_status {
+            LspStatus::Unavailable(reason) => {
+                let on_install_lsp = actions.on_install_lsp.clone();
+                let status_text = format!("{server_prefix}: {}", tr!("shell.ide.lsp_install"));
+                let tooltip_text = format!("{reason} — {}", tr!("shell.ide.lsp_install_hint"));
+                bar = bar.left(
+                    Button::new("status-bar-lsp")
+                        .xsmall()
+                        .ghost()
+                        .tooltip(SharedString::from(tooltip_text))
+                        .on_click(move |_, window, cx| on_install_lsp(window, cx))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(cx.theme().info)
+                                .child(IconName::Download)
+                                .child(SharedString::from(status_text)),
+                        ),
+                );
+            }
+            LspStatus::Installing => {
+                let status_text = format!("{server_prefix}: {}", tr!("shell.ide.lsp_installing"));
+                bar = bar.left(
+                    Button::new("status-bar-lsp")
+                        .xsmall()
+                        .ghost()
+                        .disabled(true)
+                        .tooltip(tr!("shell.ide.lsp_installing_hint"))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(Spinner::new().xsmall())
+                                .child(SharedString::from(status_text)),
+                        ),
+                );
+            }
+            other => {
+                let (status_text, tooltip_text, tone_color) = match other {
+                    LspStatus::Ready => (
+                        format!("{server_prefix}: {}", tr!("shell.ide.lsp_ready")),
+                        tr!("shell.ide.lsp_restart_hint"),
+                        cx.theme().muted_foreground,
+                    ),
+                    LspStatus::Starting => (
+                        format!("{server_prefix}: {}", tr!("shell.ide.lsp_starting")),
+                        tr!("shell.ide.lsp_restart_hint"),
+                        cx.theme().muted_foreground,
+                    ),
+                    LspStatus::Failed(reason) => (
+                        format!("{server_prefix}: {}", tr!("shell.ide.lsp_failed")),
+                        format!("{reason} — {}", tr!("shell.ide.lsp_restart_hint")),
+                        cx.theme().danger,
+                    ),
+                    LspStatus::Exited(_) => (
+                        format!("{server_prefix}: {}", tr!("shell.ide.lsp_offline")),
+                        tr!("shell.ide.lsp_restart_hint"),
+                        cx.theme().warning,
+                    ),
+                    LspStatus::Inactive | LspStatus::Unavailable(_) | LspStatus::Installing => (
+                        format!("{server_prefix}: {}", tr!("shell.ide.lsp_offline")),
+                        tr!("shell.ide.lsp_restart_hint"),
+                        cx.theme().muted_foreground,
+                    ),
+                };
+                let on_restart_lsp = actions.on_restart_lsp.clone();
+                bar = bar.left(
+                    Button::new("status-bar-lsp")
+                        .xsmall()
+                        .ghost()
+                        .tooltip(SharedString::from(tooltip_text))
+                        .on_click(move |_, window, cx| on_restart_lsp(window, cx))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(tone_color)
+                                .child(SharedString::from(status_text)),
+                        ),
+                );
+            }
+        }
     }
 
     // Center: Transient file status + dismiss button

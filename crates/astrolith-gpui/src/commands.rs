@@ -51,6 +51,7 @@ pub(crate) enum CommandId {
     RenameSymbol,
     FormatDocument,
     RestartLanguageServer,
+    InstallLanguageServer,
     OpenContentFinder,
     SelectNextOccurrence,
     CursorsAtLineEnds,
@@ -150,6 +151,7 @@ pub(crate) const COMMANDS: &[CommandId] = &[
     CommandId::RenameSymbol,
     CommandId::FormatDocument,
     CommandId::RestartLanguageServer,
+    CommandId::InstallLanguageServer,
     CommandId::OpenContentFinder,
     CommandId::SelectNextOccurrence,
     CommandId::CursorsAtLineEnds,
@@ -258,6 +260,8 @@ pub(crate) struct CommandAvailability {
     pub updates_configured: bool,
     /// The active document has a save conflict that the resolutions can settle.
     pub save_conflict: bool,
+    /// The active Build document has a language with an installable LSP server.
+    pub lsp_installable: bool,
 }
 
 /// One collection offered as a switch command.
@@ -452,6 +456,11 @@ impl CommandId {
             | Self::RestartLanguageServer => {
                 state.active_entry && state.workspace_mode == WorkspaceMode::Build
             }
+            Self::InstallLanguageServer => {
+                state.active_entry
+                    && state.workspace_mode == WorkspaceMode::Build
+                    && state.lsp_installable
+            }
             Self::NextTab
             | Self::PreviousTab
             | Self::CloseOtherTabs
@@ -523,6 +532,7 @@ impl CommandId {
             Self::RenameSymbol => tr!("commands.label.rename_symbol"),
             Self::FormatDocument => tr!("commands.label.format_document"),
             Self::RestartLanguageServer => tr!("commands.label.restart_language_server"),
+            Self::InstallLanguageServer => tr!("commands.label.install_language_server"),
             Self::OpenContentFinder => tr!("commands.label.content_finder"),
             Self::SelectNextOccurrence => tr!("commands.label.select_next_occurrence"),
             Self::CursorsAtLineEnds => tr!("commands.label.add_cursors_at_line_ends"),
@@ -1121,6 +1131,7 @@ pub(crate) fn install_menus(
                 CommandId::GoToSymbol,
                 CommandId::FindReferences,
                 CommandId::RestartLanguageServer,
+                CommandId::InstallLanguageServer,
                 CommandId::OpenContentFinder,
                 CommandId::SelectNextOccurrence,
                 CommandId::CursorsAtLineEnds,
@@ -1295,6 +1306,7 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::GoToSymbol
         | CommandId::FindReferences
         | CommandId::RestartLanguageServer
+        | CommandId::InstallLanguageServer
         | CommandId::OpenContentFinder
         | CommandId::SelectNextOccurrence
         | CommandId::CursorsAtLineEnds
@@ -1779,5 +1791,34 @@ mod tests {
         };
         assert!(!CommandId::CopyPreviewUrl.is_available(stopped));
         assert!(!CommandId::OpenPreview.is_available(stopped));
+    }
+
+    #[test]
+    fn install_language_server_requires_build_mode_and_installable_lsp() {
+        let build_installable = CommandAvailability {
+            active_entry: true,
+            workspace_mode: WorkspaceMode::Build,
+            lsp_installable: true,
+            ..CommandAvailability::default()
+        };
+        assert!(CommandId::InstallLanguageServer.is_available(build_installable));
+        assert!(
+            !CommandId::InstallLanguageServer.is_available(CommandAvailability {
+                lsp_installable: false,
+                ..build_installable
+            })
+        );
+        assert!(
+            !CommandId::InstallLanguageServer.is_available(CommandAvailability {
+                workspace_mode: WorkspaceMode::Writing,
+                ..build_installable
+            })
+        );
+        assert!(
+            !CommandId::InstallLanguageServer.is_available(CommandAvailability {
+                active_entry: false,
+                ..build_installable
+            })
+        );
     }
 }

@@ -431,6 +431,10 @@ editor:
         en: "Language server ready."
         zh-CN: "语言服务器已就绪。"
         ja: "ランゲージサーバーの準備ができました。"
+      unavailable:
+        en: "Language server not installed. Build continues without language support."
+        zh-CN: "未安装语言服务器。构建将在没有语言支持的情况下继续。"
+        ja: "言語サーバーがインストールされていません。言語サポートなしでビルドを続行します。"
       failed_retry:
         en: "Language server failed: %{error}. Retrying once."
         zh-CN: "语言服务器失败：%{error}。正在重试一次。"

@@ -1644,6 +1644,107 @@ impl Shell {
         });
     }
 
+    /// Open the explicit confirmation dialog for managed LSP installation.
+    fn open_install_lsp_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(plan_result) = self.project.read(cx).active_lsp_install_plan(cx) else {
+            return;
+        };
+        let plan = match plan_result {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.file_status = tr!("shell.ide.lsp_install_failed", error = error);
+                cx.notify();
+                return;
+            }
+        };
+        if !self.prepare_dialog(window, cx) {
+            return;
+        }
+        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let project = self.project.clone();
+        let title = tr!(
+            "shell.ide.lsp_install_dialog_title",
+            server = plan.server_id
+        );
+        let packages = plan.packages.join(", ");
+        let manager = plan
+            .package_manager
+            .map(|pm| pm.as_str())
+            .unwrap_or("pnpm / bun / yarn / npm")
+            .to_owned();
+        let location = plan.target_dir.display().to_string();
+        let confirm: crate::ide::status_bar::StatusAction = {
+            let plan = plan.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                window.close_dialog(cx);
+                project.update(cx, |project, cx| {
+                    project.install_active_lsp(plan.clone(), cx);
+                });
+            })
+        };
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let mono = cx.theme().mono_font_family.clone();
+            let muted = cx.theme().muted_foreground;
+            let ok_confirm = confirm.clone();
+            let button_confirm = confirm.clone();
+            let return_focus = return_focus.clone();
+            let detail_row = |label: String, value: String| {
+                div()
+                    .v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(div().text_xs().text_color(muted).child(label))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_family(mono.clone())
+                            .child(SharedString::from(value)),
+                    )
+            };
+            dialog
+                .title(title.clone())
+                .on_ok(move |_, window, cx| {
+                    ok_confirm(window, cx);
+                    true
+                })
+                .on_close(move |_, window, cx| return_focus.focus(window, cx))
+                .child(
+                    div()
+                        .v_flex()
+                        .w_full()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(tr!("shell.ide.lsp_install_dialog_body")),
+                        )
+                        .child(detail_row(
+                            tr!("shell.ide.lsp_install_dialog_packages"),
+                            packages.clone(),
+                        ))
+                        .child(detail_row(
+                            tr!("shell.ide.lsp_install_dialog_manager"),
+                            manager.clone(),
+                        ))
+                        .child(detail_row(
+                            tr!("shell.ide.lsp_install_dialog_location"),
+                            location.clone(),
+                        )),
+                )
+                .footer(crate::ui::dialog_footer([
+                    Button::new("install-lsp-cancel")
+                        .label(tr!("shell.ide.lsp_install_dialog_cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    Button::new("install-lsp-confirm")
+                        .primary()
+                        .label(tr!("shell.ide.lsp_install_dialog_confirm"))
+                        .on_click(move |_, window, cx| button_confirm(window, cx))
+                        .into_any_element(),
+                ]))
+        });
+    }
+
     /// Open a bundled help surface. Nothing here reaches the network.
     fn open_help(&mut self, surface: HelpSurface, window: &mut Window, cx: &mut Context<Self>) {
         if !self.prepare_dialog(window, cx) {
@@ -4299,6 +4400,9 @@ impl Shell {
                 self.file_status = tr!("shell.ide.lsp_restarting");
                 cx.notify();
             }
+            CommandId::InstallLanguageServer => {
+                self.open_install_lsp_dialog(window, cx);
+            }
             CommandId::SelectNextOccurrence => {
                 self.project
                     .update(cx, |project, cx| project.select_next_occurrence(cx));
@@ -5150,6 +5254,7 @@ fn command_icon(command: CommandId) -> IconName {
         CommandId::RenameSymbol => IconName::SquarePen,
         CommandId::FormatDocument => IconName::FileCode,
         CommandId::RestartLanguageServer => IconName::RefreshCw,
+        CommandId::InstallLanguageServer => IconName::Download,
         CommandId::OpenContentFinder => IconName::FileSearch,
         CommandId::SelectNextOccurrence => IconName::TextCursor,
         CommandId::CursorsAtLineEnds => IconName::List,
@@ -5442,6 +5547,14 @@ impl Render for Shell {
                     Rc::new(move |window, cx| {
                         let _ = owner.update(cx, |this, cx| {
                             this.execute(CommandId::RestartLanguageServer, window, cx)
+                        });
+                    })
+                },
+                on_install_lsp: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.execute(CommandId::InstallLanguageServer, window, cx)
                         });
                     })
                 },

@@ -190,8 +190,12 @@ impl EventEmitter<SessionChanged> for DocumentSession {}
 /// What this document's language server is doing, for the status line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum LspStatus {
-    /// No server is expected right now (Writer view, stopped, or not installed).
+    /// No server is expected right now (Writer view, stopped, or language has no server).
     Inactive,
+    /// The server executable was not found; the user can install it explicitly.
+    Unavailable(String),
+    /// Managed installation is currently in flight.
+    Installing,
     /// Discovery or the initialize handshake is in flight.
     Starting,
     /// The server completed its handshake and providers are installed.
@@ -2550,6 +2554,14 @@ impl DocumentSession {
             return;
         }
         self.lsp_status = status;
+        cx.notify();
+    }
+
+    /// Record that no language server executable was found for this document.
+    pub(crate) fn note_lsp_unavailable(&mut self, reason: String, cx: &mut Context<Self>) {
+        self.lsp_status = LspStatus::Unavailable(reason);
+        self.set_lsp_notice(tr!("editor.session.lsp.unavailable"));
+        cx.emit(SessionChanged);
         cx.notify();
     }
 

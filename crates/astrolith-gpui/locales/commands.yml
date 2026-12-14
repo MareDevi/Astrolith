@@ -251,6 +251,10 @@ commands:
       en: "Restart language server"
       zh-CN: "重启语言服务器"
       ja: "言語サーバーを再起動"
+    install_language_server:
+      en: "Install language server…"
+      zh-CN: "安装语言服务器…"
+      ja: "言語サーバーをインストール…"
     content_finder:
       en: "Content finder…"
       zh-CN: "内容查找器…"
@@ -513,6 +517,10 @@ commands:
         en: "Logs"
         zh-CN: "日志"
         ja: "ログ"
+      language_servers:
+        en: "Managed language servers"
+        zh-CN: "托管语言服务器"
+        ja: "管理対象の言語サーバー"
       unavailable:
         en: "Unavailable: %{reason}"
         zh-CN: "不可用：%{reason}"

@@ -4291,6 +4291,7 @@ impl ProjectWorkspace {
             fullscreen: self.view_fullscreen,
             updates_configured: false,
             save_conflict,
+            lsp_installable: self.has_installable_lsp(cx),
         }
     }
 

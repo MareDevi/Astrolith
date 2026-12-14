@@ -183,6 +183,10 @@ pub(crate) fn local_paths() -> Vec<LocalPathRow> {
             label_key: "commands.help.local_data.logs",
             path: display_path(astrolith_observability::default_log_dir()),
         },
+        LocalPathRow {
+            label_key: "commands.help.local_data.language_servers",
+            path: display_path(astrolith_lsp::managed_lsp_dir()),
+        },
     ]
 }
 
@@ -369,14 +373,14 @@ mod tests {
     #[test]
     fn local_paths_are_directories_without_document_content() {
         let rows = local_paths();
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 5);
         for row in &rows {
             assert!(!row.path.is_empty());
             assert!(!row.path.contains('\n'));
         }
-        for (row, leaf) in rows
-            .iter()
-            .zip(["preferences", "recovery", "save-failures", "logs"])
+        for (row, leaf) in
+            rows.iter()
+                .zip(["preferences", "recovery", "save-failures", "logs", "lsp"])
         {
             if !row.path.starts_with("Unavailable") {
                 assert!(

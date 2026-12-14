@@ -582,6 +582,62 @@ shell:
       en: Click to restart language server
       zh-CN: 点击以重启语言服务器
       ja: クリックして言語サーバーを再起動
+    lsp_install:
+      en: Install…
+      zh-CN: 安装…
+      ja: インストール…
+    lsp_install_hint:
+      en: Click to install language server
+      zh-CN: 点击以安装语言服务器
+      ja: クリックして言語サーバーをインストール
+    lsp_installing:
+      en: Installing…
+      zh-CN: 正在安装…
+      ja: インストール中…
+    lsp_installing_hint:
+      en: Installing language server…
+      zh-CN: 正在安装语言服务器…
+      ja: 言語サーバーをインストールしています…
+    lsp_installing_status:
+      en: "Installing %{server} language server…"
+      zh-CN: "正在安装 %{server} 语言服务器…"
+      ja: "%{server} 言語サーバーをインストールしています…"
+    lsp_installed_status:
+      en: "Installed %{server} language server."
+      zh-CN: "已安装 %{server} 语言服务器。"
+      ja: "%{server} 言語サーバーをインストールしました。"
+    lsp_install_failed:
+      en: "Could not install language server: %{error}"
+      zh-CN: "无法安装语言服务器：%{error}"
+      ja: "言語サーバーをインストールできませんでした: %{error}"
+    lsp_install_dialog_title:
+      en: "Install %{server} language server"
+      zh-CN: "安装 %{server} 语言服务器"
+      ja: "%{server} 言語サーバーをインストール"
+    lsp_install_dialog_body:
+      en: "Astrolith will install this language server into its managed local directory. Your project's package.json will not be modified."
+      zh-CN: "Astrolith 将把此语言服务器安装到其本地托管目录中，不会修改项目的 package.json。"
+      ja: "Astrolith はこの言語サーバーを管理対象のローカルディレクトリにインストールします。プロジェクトの package.json は変更されません。"
+    lsp_install_dialog_packages:
+      en: Packages
+      zh-CN: 软件包
+      ja: パッケージ
+    lsp_install_dialog_manager:
+      en: Package manager
+      zh-CN: 包管理器
+      ja: パッケージマネージャー
+    lsp_install_dialog_location:
+      en: Install location
+      zh-CN: 安装位置
+      ja: インストール先
+    lsp_install_dialog_confirm:
+      en: Install
+      zh-CN: 安装
+      ja: インストール
+    lsp_install_dialog_cancel:
+      en: Cancel
+      zh-CN: 取消
+      ja: キャンセル
     cursor_position:
       en: "Ln %{line}, Col %{column}"
       zh-CN: "行 %{line}，列 %{column}"

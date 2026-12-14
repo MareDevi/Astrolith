@@ -35,6 +35,12 @@ pub(super) const LSP_RESTART_DELAY_MS: u64 = 500;
 /// Stable server process identity (from [`LanguageId::server_id`]).
 type ServerId = &'static str;
 
+/// Distinguishes a missing executable (installable) from a real spawn/start failure.
+enum LspStartError {
+    NotFound(String),
+    Failed(String),
+}
+
 /// A test seam for the process the registry would otherwise discover.
 #[cfg(test)]
 pub(super) type LspStartHook = dyn Fn(PathBuf, LanguageId) -> Pin<Box<dyn Future<Output = Result<LspClient, String>> + Send>>
@@ -90,6 +96,9 @@ pub(super) struct LspRegistry {
     events: HashMap<ServerId, Task<()>>,
     /// In-flight discovery/start per server id, so one server starts once.
     starts: HashMap<ServerId, Task<()>>,
+    /// In-flight managed installation per server id, so clicking Install twice
+    /// never spawns duplicate package-manager installs.
+    installs: HashMap<ServerId, Task<()>>,
     /// Pending single restart per failed server id.
     restarts: HashMap<ServerId, Task<()>>,
     /// Server and document whose discovery failed, so one Build attachment
@@ -283,6 +292,13 @@ impl ProjectWorkspace {
             return;
         }
 
+        if self.lsp.installs.contains_key(target.server_id) {
+            target.session.update(cx, |session, cx| {
+                session.note_lsp_status(LspStatus::Installing, cx)
+            });
+            return;
+        }
+
         if self.lsp.starts.contains_key(target.server_id) {
             target.session.update(cx, |session, cx| {
                 session.note_lsp_status(LspStatus::Starting, cx)
@@ -372,7 +388,9 @@ impl ProjectWorkspace {
         });
         let starter = self.lsp_starter(root, language);
         let task = cx.spawn(async move |this, cx| {
-            let started = runtime::spawn(cx, starter).await.unwrap_or_else(Err);
+            let started = runtime::spawn(cx, starter)
+                .await
+                .unwrap_or_else(|error| Err(LspStartError::Failed(error)));
             let _ = this.update(cx, |project, cx| {
                 project.finish_lsp_start(server_id, language, document, generation, started, cx)
             });
@@ -385,17 +403,23 @@ impl ProjectWorkspace {
         &self,
         root: PathBuf,
         language: LanguageId,
-    ) -> Pin<Box<dyn Future<Output = Result<LspClient, String>> + Send>> {
+    ) -> Pin<Box<dyn Future<Output = Result<LspClient, LspStartError>> + Send>> {
         #[cfg(test)]
         if let Some(hook) = self.lsp_start_hook.clone() {
-            return hook(root, language);
+            let future = hook(root, language);
+            return Box::pin(async move { future.await.map_err(LspStartError::Failed) });
         }
         Box::pin(async move {
-            let spec =
-                astrolith_lsp::discover(&root, language).map_err(|error| error.to_string())?;
+            let spec = match astrolith_lsp::discover(&root, language) {
+                Ok(spec) => spec,
+                Err(error @ astrolith_lsp::DiscoveryError::NotFound { .. }) => {
+                    return Err(LspStartError::NotFound(error.to_string()));
+                }
+                Err(error) => return Err(LspStartError::Failed(error.to_string())),
+            };
             LspClient::spawn_process(spec.into())
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| LspStartError::Failed(error.to_string()))
         })
     }
 
@@ -406,7 +430,7 @@ impl ProjectWorkspace {
         language: LanguageId,
         document: PathBuf,
         generation: u64,
-        result: Result<LspClient, String>,
+        result: Result<LspClient, LspStartError>,
         cx: &mut Context<Self>,
     ) {
         self.lsp.starts.remove(server_id);
@@ -442,7 +466,20 @@ impl ProjectWorkspace {
                 });
                 self.lsp.events.insert(server_id, task);
             }
-            Err(error) => {
+            Err(LspStartError::NotFound(error)) => {
+                self.lsp.unavailable.insert(server_id, document.clone());
+                tracing::info!(
+                    server = server_id,
+                    language = language.as_str(),
+                    document = %document.display(),
+                    %error,
+                    "language server not installed for this document"
+                );
+                if let Some(session) = self.sessions.get(&document).cloned() {
+                    session.update(cx, |session, cx| session.note_lsp_unavailable(error, cx));
+                }
+            }
+            Err(LspStartError::Failed(error)) => {
                 self.lsp.unavailable.insert(server_id, document.clone());
                 tracing::info!(
                     server = server_id,
@@ -689,6 +726,7 @@ impl ProjectWorkspace {
     /// the bounded grace path runs exactly once per process.
     pub(crate) fn shutdown_lsp(&mut self, cx: &mut Context<Self>) {
         self.lsp.starts.clear();
+        self.lsp.installs.clear();
         self.lsp.restarts.clear();
         self.lsp.events.clear();
         self.lsp.unavailable.clear();
@@ -779,6 +817,9 @@ impl ProjectWorkspace {
             return;
         };
         let server_id = target.server_id;
+        if self.lsp.installs.contains_key(server_id) {
+            return;
+        }
         self.lsp.restarts.remove(server_id);
         self.release_lsp_server(server_id, cx);
         self.detach_lsp_server_sessions(server_id, cx);
@@ -786,6 +827,115 @@ impl ProjectWorkspace {
         self.lsp.retried.remove(server_id);
         self.sync_lsp(cx);
         cx.notify();
+    }
+
+    /// Whether the active Build document has a language with a managed server definition.
+    pub(super) fn has_installable_lsp(&self, cx: &App) -> bool {
+        self.lsp_target(cx)
+            .is_some_and(|target| target.language.server().is_some())
+    }
+
+    /// Build an installation plan for the active Build document's language server.
+    pub(crate) fn active_lsp_install_plan(
+        &self,
+        cx: &App,
+    ) -> Option<Result<astrolith_lsp::InstallPlan, String>> {
+        let target = self.lsp_target(cx)?;
+        target.language.server()?;
+        Some(
+            astrolith_lsp::install_plan(target.language, self.project_root().as_deref())
+                .map_err(|error| error.to_string()),
+        )
+    }
+
+    /// Install the language server described by `plan` into XDG managed storage,
+    /// then launch it immediately when installation finishes.
+    pub(crate) fn install_active_lsp(
+        &mut self,
+        plan: astrolith_lsp::InstallPlan,
+        cx: &mut Context<Self>,
+    ) {
+        let server_id = plan.server_id;
+        if self.lsp.installs.contains_key(server_id) {
+            return;
+        }
+        self.lsp.starts.remove(server_id);
+        self.lsp.restarts.remove(server_id);
+        self.set_lsp_server_status(server_id, LspStatus::Installing, cx);
+        self.status = tr!("shell.ide.lsp_installing_status", server = server_id);
+        cx.notify();
+
+        let root = self.project_root();
+        let generation = self.generation;
+        let task = cx.spawn(async move |this, cx| {
+            let result = runtime::spawn(cx, async move {
+                astrolith_lsp::install_server(&plan, root.as_deref())
+                    .await
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(Err);
+            let _ = this.update(cx, |project, cx| {
+                project.finish_lsp_install(server_id, generation, result, cx);
+            });
+        });
+        self.lsp.installs.insert(server_id, task);
+    }
+
+    fn finish_lsp_install(
+        &mut self,
+        server_id: ServerId,
+        generation: u64,
+        result: Result<PathBuf, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.lsp.installs.remove(server_id);
+        if generation != self.generation {
+            return;
+        }
+        match result {
+            Ok(_) => {
+                self.lsp.unavailable.remove(server_id);
+                self.lsp.retried.remove(server_id);
+                self.status = tr!("shell.ide.lsp_installed_status", server = server_id);
+                self.sync_lsp(cx);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    server = server_id,
+                    %error,
+                    "managed language server install failed"
+                );
+                self.set_lsp_server_status(server_id, LspStatus::Unavailable(error.clone()), cx);
+                self.status = tr!("shell.ide.lsp_install_failed", error = error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_lsp_server_status(
+        &self,
+        server_id: ServerId,
+        status: LspStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let matching: Vec<Entity<DocumentSession>> = self
+            .sessions
+            .iter()
+            .filter_map(|(path, session)| {
+                self.lsp_target_for(&root, path, session, cx)
+                    .filter(|target| target.server_id == server_id)
+                    .map(|_| session.clone())
+            })
+            .collect();
+        for session in matching {
+            session.update(cx, |session, cx| {
+                session.note_lsp_status(status.clone(), cx);
+            });
+        }
     }
 
     /// Format the active Build document through its attached language server.
@@ -2197,5 +2347,105 @@ mod tests {
             2,
             "one restart per attachment, never a restart loop"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn missing_server_marks_session_unavailable_and_exposes_install_plan(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = fixture();
+        std::fs::write(dir.path().join("src/one.ts"), "export const one = 1;\n").unwrap();
+        std::fs::write(dir.path().join("src/notes.md"), "# Notes\n").unwrap();
+
+        let (handle, view) = mount(cx);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let counter = starts.clone();
+        let hook: Arc<LspStartHook> = Arc::new(move |_root, _language| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Err("still missing".to_owned()) })
+        });
+        view.update(cx, |view, _| view.lsp_start_hook = Some(hook));
+        open_project_and_wait(cx, handle, &view, dir.path()).await;
+
+        let (one_path, one_session) = open_source(cx, handle, &view, "src/one.ts").await;
+        // Not in Build mode yet -> no install plan.
+        assert!(view.read_with(cx, |view, cx| view.active_lsp_install_plan(cx).is_none()));
+
+        enter_build(cx, handle, &view, true);
+        wait_for(cx, || starts.load(Ordering::SeqCst) == 1, "initial start").await;
+        wait_for_status(
+            cx,
+            &one_session,
+            LspStatus::Failed("still missing".into()),
+            "initial failure",
+        )
+        .await;
+
+        // Simulate DiscoveryError::NotFound completion: session becomes Unavailable
+        // with a clean non-error notice, and active_lsp_install_plan returns the plan.
+        let generation = view.read_with(cx, |view, _| view.generation);
+        view.update(cx, |view, cx| {
+            view.finish_lsp_start(
+                "typescript",
+                LanguageId::TypeScript,
+                one_path.clone(),
+                generation,
+                Err(LspStartError::NotFound(
+                    "typescript-language-server not found".into(),
+                )),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            session_status(cx, &one_session),
+            LspStatus::Unavailable("typescript-language-server not found".into())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.status.clone()),
+            "Language server not installed. Build continues without language support."
+        );
+
+        let plan = view
+            .read_with(cx, |view, cx| view.active_lsp_install_plan(cx))
+            .expect("TypeScript build document should have an install plan")
+            .expect("install plan should resolve");
+        assert_eq!(plan.server_id, "typescript");
+        assert_eq!(plan.packages, ["typescript-language-server", "typescript"]);
+
+        // Install failure restores Unavailable and surfaces the error in workspace status.
+        view.update(cx, |view, cx| {
+            view.set_lsp_server_status("typescript", LspStatus::Installing, cx);
+            view.finish_lsp_install("typescript", generation, Err("network offline".into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            session_status(cx, &one_session),
+            LspStatus::Unavailable("network offline".into())
+        );
+        assert_eq!(
+            view.read_with(cx, |view, _| view.status.clone()),
+            "Could not install language server: network offline"
+        );
+
+        // Install success clears unavailable/retried and immediately launches via sync_lsp.
+        view.update(cx, |view, cx| {
+            view.finish_lsp_install(
+                "typescript",
+                generation,
+                Ok(dir.path().join("node_modules/.bin")),
+                cx,
+            );
+        });
+        wait_for(
+            cx,
+            || starts.load(Ordering::SeqCst) == 2,
+            "fresh start after install completes",
+        )
+        .await;
+
+        // Markdown has no managed LSP -> active_lsp_install_plan returns None.
+        let (_md_path, _md_session) = open_source(cx, handle, &view, "src/notes.md").await;
+        assert!(view.read_with(cx, |view, cx| view.active_lsp_install_plan(cx).is_none()));
     }
 }
