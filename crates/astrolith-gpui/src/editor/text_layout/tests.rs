@@ -568,3 +568,134 @@ fn theme_changes_restyle_cached_table_cells(cx: &mut TestAppContext) {
         assert_eq!(cell.run_at(0).color, gpui_kit::white());
     });
 }
+
+fn source_test_style() -> Arc<source::SourceStyle> {
+    Arc::new(source::SourceStyle {
+        font: font(".SystemUIFont"),
+        font_size: px(14.),
+        line_height: 1.5,
+        foreground: gpui_kit::black(),
+        selection: gpui_kit::black(),
+        caret: gpui_kit::black(),
+    })
+}
+
+fn prepare_source_until_ready(
+    layout: &mut source::SourceLayout,
+    text_system: &WindowTextSystem,
+    viewport: source::SourceViewport,
+) {
+    let runs = source::PlainSourceRuns {
+        style: layout.style().clone(),
+    };
+    for _ in 0..64 {
+        let prepared = layout.prepare(text_system, viewport, None, &runs);
+        if !prepared.pending {
+            return;
+        }
+    }
+    panic!("source layout did not converge within 64 frames");
+}
+
+#[gpui_kit::test]
+fn source_layout_horizontal_scroll_past_chunk_zero_uses_chunk_x(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let text_system = WindowTextSystem::new(cx.text_system().clone());
+        let text = "abcdefgh".repeat(1024 * 16);
+        let mut layout =
+            source::SourceLayout::new(SharedString::from(text), source_test_style(), 800.);
+        let scroll_x = 80_000.;
+        let viewport = source::SourceViewport {
+            scroll_x,
+            scroll_y: 0.,
+            width: 800.,
+            height: 400.,
+        };
+        prepare_source_until_ready(&mut layout, &text_system, viewport);
+
+        assert!(
+            layout.caret(0).is_none(),
+            "viewport scrolled past chunk 0 does not retain offset 0 in the active window"
+        );
+        let target_x = scroll_x + 120.;
+        let hit = layout
+            .hit_test(point(px(target_x), px(5.)))
+            .expect("scrolled window hit-tests in content coordinates");
+        assert!(hit >= 4096, "hit offset must lie beyond chunk 0: got {hit}");
+        let (caret, _) = layout
+            .caret(hit)
+            .expect("hit offset resolves a caret in the same window");
+        assert!(
+            (f32::from(caret.x) - target_x).abs() < 32.,
+            "caret x ({:?}) must match scrolled content x ({target_x})",
+            caret.x
+        );
+        let round_trip = layout
+            .hit_test(point(caret.x + px(0.5), caret.y + px(1.)))
+            .expect("caret point round-trips through hit_test");
+        assert_eq!(round_trip, hit);
+
+        let runs = source::PlainSourceRuns {
+            style: layout.style().clone(),
+        };
+        layout.prepare(&text_system, viewport, None, &runs);
+        assert_eq!(
+            layout.stats().reused_lines,
+            1,
+            "a covered scrolled window is reused instead of re-shaped"
+        );
+        assert_eq!(layout.stats().shaped_lines, 0);
+    });
+}
+
+#[gpui_kit::test]
+fn source_layout_set_text_evicts_shifted_subsequent_lines(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let text_system = WindowTextSystem::new(cx.text_system().clone());
+        let viewport = source::SourceViewport {
+            scroll_x: 0.,
+            scroll_y: 0.,
+            width: 600.,
+            height: 400.,
+        };
+        let mut layout = source::SourceLayout::new(
+            SharedString::from("alpha\nbeta\ngamma\n"),
+            source_test_style(),
+            600.,
+        );
+        prepare_source_until_ready(&mut layout, &text_system, viewport);
+        let row_height = layout.row_height();
+        assert_eq!(
+            layout.hit_test(point(px(0.), px(2. * row_height + 2.))),
+            Some(11)
+        );
+
+        // Grow line 0 so line 2 shifts from byte 11 to byte 20 without changing line count.
+        layout.set_text(SharedString::from("alpha_extended\nbeta\ngamma\n"));
+        prepare_source_until_ready(&mut layout, &text_system, viewport);
+        assert_eq!(
+            layout.hit_test(point(px(0.), px(2. * row_height + 2.))),
+            Some(20),
+            "line 2 hit-test reflects shifted byte offsets after editing line 0"
+        );
+        let (caret, _) = layout
+            .caret(20)
+            .expect("line 2 caret resolves at its new byte offset");
+        assert_eq!(caret, point(px(0.), px(2. * row_height)));
+
+        // Insert a newline on line 0 so gamma moves to line 3 (byte 17).
+        layout.set_text(SharedString::from("alpha\nextra\nbeta\ngamma\n"));
+        prepare_source_until_ready(&mut layout, &text_system, viewport);
+        assert_eq!(
+            layout.hit_test(point(px(0.), px(3. * row_height + 2.))),
+            Some(17),
+            "line 3 hit-test reflects inserted line above it"
+        );
+        let (caret, _) = layout
+            .caret(17)
+            .expect("line 3 caret resolves at its new line index and offset");
+        assert_eq!(caret, point(px(0.), px(3. * row_height)));
+    });
+}

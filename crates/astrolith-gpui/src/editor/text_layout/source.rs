@@ -263,22 +263,28 @@ impl SourceLayout {
             return;
         }
         let (prefix, suffix) = common_affixes(&old, &self.text);
-        let first_old = old_starts
+        let old_lines = &old_starts[..old_starts.len().saturating_sub(1)];
+        let new_lines = &self.line_starts[..self.line_starts.len().saturating_sub(1)];
+        let first_old = old_lines
             .partition_point(|start| *start <= prefix)
             .saturating_sub(1);
-        let last_old = old_starts
+        let last_old = old_lines
             .partition_point(|start| *start < old.len().saturating_sub(suffix))
             .saturating_sub(1);
-        let last_new = self
-            .line_starts
+        let last_new = new_lines
             .partition_point(|start| *start < self.text.len().saturating_sub(suffix))
             .saturating_sub(1);
         let first = first_old;
         let end = last_old.max(last_new);
-        // Simple bound: when the edited region spans lines, drop every touched
-        // line. Diffs far from the edit keep their measured chunks.
-        for index in first..=end {
-            self.lines.remove(&index);
+        if old.len() != self.text.len() || old_starts.len() != self.line_starts.len() {
+            // Byte offsets or line indices shifted for every subsequent line.
+            self.lines.retain(|index, _| *index < first);
+        } else {
+            // Simple bound: when the edited region spans lines without shifting
+            // later offsets, drop only the touched lines.
+            for index in first..=end {
+                self.lines.remove(&index);
+            }
         }
     }
 
@@ -836,8 +842,8 @@ fn shape_window(
         &runs.runs(context_start..end),
         None,
     );
-    let (prefix, suffix) = shaped.split_at(start - context_start);
-    let x = f32::from(prefix.width());
+    let (_, suffix) = shaped.split_at(start - context_start);
+    let x = chunk_x(line, start);
     Some(ShapedWindow {
         start,
         end,

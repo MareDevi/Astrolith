@@ -572,11 +572,19 @@ impl SourceSurface {
                 .and_then(|line| self.state.borrow().layout.as_ref()?.line_start(line))
                 .unwrap_or(0),
             "end" => line
-                .and_then(|line| self.state.borrow().layout.as_ref()?.line_end(line))
-                .map(|end| {
-                    end.saturating_sub(usize::from(
-                        end > 0 && &self.text.slice(end - 1..end) == "\n",
-                    ))
+                .and_then(|line| self.state.borrow().layout.as_ref()?.line_range(line))
+                .map(|range| {
+                    let mut end = range.end;
+                    if end > range.start && self.text.chars_at(end).reversed().next() == Some('\n')
+                    {
+                        end -= 1;
+                        if end > range.start
+                            && self.text.chars_at(end).reversed().next() == Some('\r')
+                        {
+                            end -= 1;
+                        }
+                    }
+                    end
                 })
                 .unwrap_or(0),
             _ => return false,
@@ -918,7 +926,7 @@ impl SourceSurface {
             let index = start + offset;
             let mut row = div()
                 .id(ElementId::Name(
-                    format!("completion-row-{}", item.label).into(),
+                    format!("completion-row-{index}-{}", item.label).into(),
                 ))
                 .h(px(placement.row_height))
                 .w_full()
@@ -1348,7 +1356,7 @@ impl SourceSurface {
             let index = start + offset;
             let row = div()
                 .id(ElementId::Name(
-                    format!("code-action-row-{}", item.action.title).into(),
+                    format!("code-action-row-{index}-{}", item.action.title).into(),
                 ))
                 .h(px(placement.row_height))
                 .w_full()
@@ -1550,10 +1558,17 @@ impl SourceSurface {
             .items_center()
             .gap_1()
             .child(
-                Input::new(&self.find_query)
-                    .small()
-                    .w(rems(13.75))
-                    .aria_label(tr!("editor.source.find_in_document")),
+                div()
+                    .on_action(cx.listener(|this, action: &input::Enter, _, cx| {
+                        this.find_step(!action.shift, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        Input::new(&self.find_query)
+                            .small()
+                            .w(rems(13.75))
+                            .aria_label(tr!("editor.source.find_in_document")),
+                    ),
             )
             .child(count)
             .child(previous)
@@ -1567,10 +1582,17 @@ impl SourceSurface {
                 .items_center()
                 .gap_1()
                 .child(
-                    Input::new(&self.find_replace)
-                        .small()
-                        .w(rems(13.75))
-                        .aria_label(tr!("editor.source.replace_with")),
+                    div()
+                        .on_action(cx.listener(|this, _: &input::Enter, window, cx| {
+                            this.replace_matches(false, window, cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            Input::new(&self.find_replace)
+                                .small()
+                                .w(rems(13.75))
+                                .aria_label(tr!("editor.source.replace_with")),
+                        ),
                 )
                 .child(
                     Button::new("find-replace")
@@ -1605,10 +1627,6 @@ impl SourceSurface {
                 .v_flex()
                 .gap_1()
                 .p_1p5()
-                .on_action(cx.listener(|this, action: &input::Enter, _, cx| {
-                    this.find_step(!action.shift, cx);
-                    cx.stop_propagation();
-                }))
                 .on_action(cx.listener(|this, _: &input::Escape, window, cx| {
                     this.close_find(window, cx);
                     cx.stop_propagation();
@@ -2336,6 +2354,7 @@ impl Render for SourceSurface {
                         return;
                     }
                     this.dismiss_completion(cx);
+                    this.dismiss_code_actions(cx);
                     this.select(event.position, event.modifiers.shift, window, cx);
                     window.prevent_default();
                 }),
@@ -2753,6 +2772,7 @@ mod tests {
     };
 
     struct SourceHost {
+        _session: Entity<DocumentSession>,
         surface: Entity<SourceSurface>,
         focus: FocusHandle,
     }
@@ -2791,6 +2811,7 @@ mod tests {
                 });
                 mounted = Some(surface.clone());
                 cx.new(|cx| SourceHost {
+                    _session: session,
                     surface,
                     focus: cx.focus_handle(),
                 })
@@ -2853,7 +2874,10 @@ mod tests {
         surface.read_with(cx, |surface, _| {
             let state = surface.state.borrow();
             let stats = state.layout.as_ref().expect("layout exists").stats();
-            assert!(stats.shaped_lines >= 1);
+            assert!(
+                stats.shaped_lines + stats.reused_lines >= 1,
+                "a visible line is shaped or reused"
+            );
             assert!(
                 stats.shaped_bytes < 64 * 1024,
                 "one frame shapes only the visible window: {} bytes",
@@ -3288,6 +3312,142 @@ mod tests {
             assert_ne!(
                 backgrounds[0], backgrounds[1],
                 "other matches are dimmer than the current one"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn navigate_end_strips_crlf_line_endings(cx: &mut TestAppContext) {
+        let (handle, surface) = mount_source(cx, "alpha\r\nbeta\r\n");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            surface.update(cx, |surface, cx| {
+                surface
+                    .editor
+                    .update(cx, |editor, cx| editor.set_selected_range(0..0, cx));
+                assert!(surface.navigate("end", false, window, cx));
+                assert_eq!(
+                    surface.editor.read(cx).cursor(),
+                    5,
+                    "End on a CRLF line lands before \\r\\n"
+                );
+                // Trailing empty line after final CRLF stays at EOF.
+                surface
+                    .editor
+                    .update(cx, |editor, cx| editor.set_selected_range(13..13, cx));
+                assert!(surface.navigate("end", false, window, cx));
+                assert_eq!(surface.editor.read(cx).cursor(), 13);
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn duplicate_overlay_labels_render_and_replace_enter_replaces(cx: &mut TestAppContext) {
+        let (handle, surface) = mount_source(cx, "foo foo\n");
+        cx.update_window(handle.into(), |_, window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.editor.update(cx, |editor, cx| {
+                    editor.focus_handle(cx).focus(window, cx);
+                    editor.present_completion_items(
+                        0,
+                        "foo",
+                        vec![
+                            lsp_types::CompletionItem {
+                                label: "dup".into(),
+                                ..Default::default()
+                            },
+                            lsp_types::CompletionItem {
+                                label: "dup".into(),
+                                ..Default::default()
+                            },
+                        ],
+                        cx,
+                    );
+                    editor.present_code_actions(
+                        vec![
+                            input::CodeActionItem {
+                                provider_id: "a".into(),
+                                action: lsp_types::CodeAction {
+                                    title: "Fix".into(),
+                                    ..Default::default()
+                                },
+                            },
+                            input::CodeActionItem {
+                                provider_id: "b".into(),
+                                action: lsp_types::CodeAction {
+                                    title: "Fix".into(),
+                                    ..Default::default()
+                                },
+                            },
+                        ],
+                        cx,
+                    );
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Open replace mode, focus replace input, dispatch Enter -> replaces current match.
+        cx.update_window(handle.into(), |_, window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(0..3, cx);
+                    editor.open_search(true, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        // Enter in query input steps the match without replacing text.
+        cx.update_window(handle.into(), |_, window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.find_query.update(cx, |input, cx| {
+                    input.focus_handle(cx).focus(window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle.into(), "enter");
+        surface.read_with(cx, |surface, cx| {
+            assert_eq!(
+                surface.editor.read(cx).text().to_string(),
+                "foo foo\n",
+                "Enter in the query field does not replace text"
+            );
+            assert_eq!(
+                surface
+                    .editor
+                    .read(cx)
+                    .search_session()
+                    .matcher
+                    .current_match_index(),
+                1,
+                "Enter in the query field advances to the next match"
+            );
+        });
+
+        // Enter in replace input replaces the current match instead of stepping.
+        cx.update_window(handle.into(), |_, window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.find_replace.update(cx, |input, cx| {
+                    input.set_value("bar", window, cx);
+                    input.focus_handle(cx).focus(window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.simulate_keystrokes(handle.into(), "enter");
+        cx.run_until_parked();
+        surface.read_with(cx, |surface, cx| {
+            assert_eq!(
+                surface.editor.read(cx).text().to_string(),
+                "foo bar\n",
+                "Enter in the replace field triggers replace instead of find_step"
             );
         });
     }
