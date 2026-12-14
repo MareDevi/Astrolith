@@ -208,9 +208,9 @@ mod tests {
     };
 
     fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<LayoutSpike>) {
-        cx.update(|cx| {
+        let task = cx.update(|cx| {
             gpui_kit::init(cx);
-            let (handle, view) = gpui_kit::open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Point::default(),
@@ -221,9 +221,9 @@ mod tests {
                 cx,
                 |window, cx| cx.new(|cx| LayoutSpike::new(window, cx)),
             )
-            .unwrap();
-            (handle.downcast::<Root>().unwrap(), view)
-        })
+        });
+        let (handle, view) = cx.foreground_executor().block_test(task).unwrap();
+        (handle.downcast::<Root>().unwrap(), view)
     }
 
     #[gpui_kit::test]
@@ -280,7 +280,7 @@ mod tests {
         let (handle, _) = mount(cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("toggle-dock:Left", cx);
+            window.click(("toggle-dock", DockPlacement::Left as usize), cx);
             assert!(
                 window
                     .try_find("navigator-panel")

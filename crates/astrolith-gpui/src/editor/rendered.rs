@@ -799,14 +799,6 @@ struct PreviewCanvas {
     selection: Option<Selection>,
 }
 
-impl IntoElement for PreviewCanvas {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for PreviewCanvas {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -949,9 +941,8 @@ fn following_hit(document: &WysiwygDocument, hit: Hit) -> Option<Hit> {
             rendered: next,
         });
     }
-    for block in hit.block + 1..document.blocks.len() {
-        let text = &document.blocks[block].text.text;
-        if !text.is_empty() {
+    for (block, item) in document.blocks.iter().enumerate().skip(hit.block + 1) {
+        if !item.text.text.is_empty() {
             return Some(Hit { block, rendered: 0 });
         }
     }
@@ -1031,13 +1022,11 @@ mod tests {
     async fn preview_installs_once_and_keeps_selection_and_copy(cx: &mut gpui_kit::TestAppContext) {
         cx.executor().allow_parking();
         let source = "A paragraph with **bold** and `code`.\n\nSecond paragraph.\n";
-        let (handle, preview) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+        cx.update(gpui_kit::init);
+        let (handle, preview) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), |_, cx| {
                 cx.new(RenderedDocument::new)
-            })
-            .unwrap()
-        });
+            });
         preview.update(cx, |preview, cx| {
             preview.set_document(None, None, Some((DocumentKind::Markdown, source)), cx);
         });
@@ -1104,13 +1093,11 @@ mod tests {
         let source = (0..2_000)
             .map(|index| format!("Paragraph {index} with several words for selection.\n\n"))
             .collect::<String>();
-        let (handle, preview) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+        cx.update(gpui_kit::init);
+        let (handle, preview) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), |_, cx| {
                 cx.new(RenderedDocument::new)
-            })
-            .unwrap()
-        });
+            });
         preview.update(cx, |preview, cx| {
             preview.set_document(None, None, Some((DocumentKind::Markdown, &source)), cx);
         });
@@ -1178,13 +1165,11 @@ mod tests {
     ) {
         cx.executor().allow_parking();
         let source = "A paragraph with **bold** and `code`.\n\n".repeat(2_000);
-        let (handle, preview) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+        cx.update(gpui_kit::init);
+        let (handle, preview) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), |_, cx| {
                 cx.new(RenderedDocument::new)
-            })
-            .unwrap()
-        });
+            });
         preview.update(cx, |preview, cx| {
             preview.set_document(None, None, Some((DocumentKind::Markdown, &source)), cx);
         });
@@ -1217,13 +1202,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn short_preview_reconciles_width_on_the_next_frame(cx: &mut gpui_kit::TestAppContext) {
-        let (handle, preview) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+        cx.update(gpui_kit::init);
+        let (handle, preview) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), |_, cx| {
                 cx.new(RenderedDocument::new)
-            })
-            .unwrap()
-        });
+            });
         preview.update(cx, |preview, cx| {
             preview.document = Arc::new(WysiwygDocument::parse("Short paragraph."));
             preview.text = "Short paragraph.".into();

@@ -706,10 +706,9 @@ async fn form_entity_renders_controls_and_applies_edits(cx: &mut gpui_kit::TestA
     let events: Arc<Mutex<Vec<FrontmatterEdit>>> = Arc::new(Mutex::new(Vec::new()));
     let recorder = events.clone();
 
-    let (handle, form) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut created = None;
-        let (handle, _host) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    cx.update(gpui_kit::init);
+    let (handle, host) =
+        crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
             let form = cx.new(FrontmatterForm::new);
             let schema = schema(vec![
                 field("title", true, FieldKind::String { format: None }),
@@ -738,9 +737,7 @@ async fn form_entity_renders_controls_and_applies_edits(cx: &mut gpui_kit::TestA
                     cx,
                 );
             });
-            created = Some(form.clone());
             let subscriber = form.clone();
-            let recorder = recorder.clone();
             cx.new(|cx| {
                 let sub = cx.subscribe(
                     &subscriber,
@@ -753,10 +750,9 @@ async fn form_entity_renders_controls_and_applies_edits(cx: &mut gpui_kit::TestA
                     _sub: sub,
                 }
             })
-        })
-        .unwrap();
-        (handle.downcast::<Root>().unwrap(), created.unwrap())
-    });
+        });
+    let handle = handle.downcast::<Root>().unwrap();
+    let form = host.read_with(cx, |host, _| host.form.clone());
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -801,10 +797,9 @@ async fn copy_as_slug_copies_without_touching_the_document(cx: &mut gpui_kit::Te
     }
 
     let text = "---\ntitle: Hello, World!\ndescription: Keep me\n---\n\n# Body\n";
-    let (handle, form) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut created = None;
-        let (handle, _host) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    cx.update(gpui_kit::init);
+    let (handle, host) =
+        crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
             let form = cx.new(FrontmatterForm::new);
             form.update(cx, |form, cx| {
                 form.set_document(
@@ -826,12 +821,10 @@ async fn copy_as_slug_copies_without_touching_the_document(cx: &mut gpui_kit::Te
                     cx,
                 );
             });
-            created = Some(form.clone());
-            cx.new(|_| Host { form: form.clone() })
-        })
-        .unwrap();
-        (handle.downcast::<Root>().unwrap(), created.unwrap())
-    });
+            cx.new(|_| Host { form })
+        });
+    let handle = handle.downcast::<Root>().unwrap();
+    let form = host.read_with(cx, |host, _| host.form.clone());
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -947,10 +940,9 @@ async fn form_renders_the_typed_control_for_every_family(cx: &mut gpui_kit::Test
         ),
     ]);
 
-    let (handle, form) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut created = None;
-        let (handle, _host) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+    cx.update(gpui_kit::init);
+    let (handle, host) =
+        crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
             let form = cx.new(FrontmatterForm::new);
             form.update(cx, |form, cx| {
                 form.set_document(
@@ -968,12 +960,10 @@ async fn form_renders_the_typed_control_for_every_family(cx: &mut gpui_kit::Test
                     cx,
                 );
             });
-            created = Some(form.clone());
-            cx.new(|_| Host { form: form.clone() })
-        })
-        .unwrap();
-        (handle.downcast::<Root>().unwrap(), created.unwrap())
-    });
+            cx.new(|_| Host { form })
+        });
+    let handle = handle.downcast::<Root>().unwrap();
+    let form = host.read_with(cx, |host, _| host.form.clone());
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -1135,33 +1125,29 @@ fn image_value_uses_the_manual_path_verbatim_and_clears(cx: &mut gpui_kit::TestA
         }
     }
 
-    let (handle, form) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut created = None;
-        let (handle, _host) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let form = cx.new(FrontmatterForm::new);
-            form.update(cx, |form, cx| {
-                form.set_document(
-                    FrontmatterDocument {
-                        schema: Some(schema(vec![field("cover", false, FieldKind::Image)])),
-                        mappings: FieldMappings::default(),
-                        references: Arc::new(ReferenceCatalog::new()),
-                        root: None,
-                        source: None,
-                        assets: None,
-                        path_mode: ImagePathMode::Relative,
-                        text: "---\ncover: old.png\n---\n".to_owned(),
-                    },
-                    window,
-                    cx,
-                );
-            });
-            created = Some(form.clone());
-            cx.new(|_| Host { form })
-        })
-        .unwrap();
-        (handle.downcast::<Root>().unwrap(), created.unwrap())
+    cx.update(gpui_kit::init);
+    let (handle, host) = crate::open_test_window(cx, WindowOptions::default(), |window, cx| {
+        let form = cx.new(FrontmatterForm::new);
+        form.update(cx, |form, cx| {
+            form.set_document(
+                FrontmatterDocument {
+                    schema: Some(schema(vec![field("cover", false, FieldKind::Image)])),
+                    mappings: FieldMappings::default(),
+                    references: Arc::new(ReferenceCatalog::new()),
+                    root: None,
+                    source: None,
+                    assets: None,
+                    path_mode: ImagePathMode::Relative,
+                    text: "---\ncover: old.png\n---\n".to_owned(),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.new(|_| Host { form })
     });
+    let handle = handle.downcast::<Root>().unwrap();
+    let form = host.read_with(cx, |host, _| host.form.clone());
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
     })
@@ -1197,37 +1183,33 @@ fn an_unparsable_value_reports_inline_and_clears_on_a_valid_edit(
         }
     }
 
-    let (handle, form) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let mut created = None;
-        let (handle, _host) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            let form = cx.new(FrontmatterForm::new);
-            let schema = schema(vec![
-                field("score", false, FieldKind::Number),
-                field("count", false, FieldKind::Integer),
-            ]);
-            form.update(cx, |form, cx| {
-                form.set_document(
-                    FrontmatterDocument {
-                        schema: Some(schema),
-                        mappings: FieldMappings::default(),
-                        references: Arc::new(ReferenceCatalog::new()),
-                        root: None,
-                        source: None,
-                        assets: None,
-                        path_mode: astrolith_core::preferences::ImagePathMode::Relative,
-                        text: "---\nscore: 1.5\ncount: 2\n---\n".to_owned(),
-                    },
-                    window,
-                    cx,
-                );
-            });
-            created = Some(form.clone());
-            cx.new(|_| Host { form })
-        })
-        .unwrap();
-        (handle.downcast::<Root>().unwrap(), created.unwrap())
+    cx.update(gpui_kit::init);
+    let (handle, host) = crate::open_test_window(cx, WindowOptions::default(), |window, cx| {
+        let form = cx.new(FrontmatterForm::new);
+        let schema = schema(vec![
+            field("score", false, FieldKind::Number),
+            field("count", false, FieldKind::Integer),
+        ]);
+        form.update(cx, |form, cx| {
+            form.set_document(
+                FrontmatterDocument {
+                    schema: Some(schema),
+                    mappings: FieldMappings::default(),
+                    references: Arc::new(ReferenceCatalog::new()),
+                    root: None,
+                    source: None,
+                    assets: None,
+                    path_mode: astrolith_core::preferences::ImagePathMode::Relative,
+                    text: "---\nscore: 1.5\ncount: 2\n---\n".to_owned(),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.new(|_| Host { form })
     });
+    let handle = handle.downcast::<Root>().unwrap();
+    let form = host.read_with(cx, |host, _| host.form.clone());
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
     })

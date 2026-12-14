@@ -1,5 +1,5 @@
 [tools]
-rust = { version = "1.99.1", mr_boxington = true, profile = "minimal", components = [
+rust = { version = "1.100.1", mr_boxington = true, profile = "minimal", components = [
   "rust-analyzer",
   "rust-src",
   "clippy",

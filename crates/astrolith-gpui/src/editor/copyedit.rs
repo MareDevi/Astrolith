@@ -479,19 +479,21 @@ mod tests {
                 gpui_kit::div()
             }
         }
-        let mut editor_slot = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                editor_slot =
+        cx.update(gpui_kit::init);
+        let editor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let editor_ref = editor_slot.clone();
+        let (handle, _host) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+                *editor_ref.borrow_mut() =
                     Some(cx.new(|cx| {
                         EditorState::new(window, cx).default_value("noun verb adjective")
                     }));
                 cx.new(|_| Host)
-            })
-            .unwrap()
-        });
-        let editor = editor_slot.expect("the editor is built with the window");
+            });
+        let editor = editor_slot
+            .borrow_mut()
+            .take()
+            .expect("the editor is built with the window");
         let handle = handle.downcast::<Root>().unwrap();
         let config = enabled(&[CopyeditCategory::Noun, CopyeditCategory::Verb]);
         cx.update_window(handle.into(), |_, _, cx| {

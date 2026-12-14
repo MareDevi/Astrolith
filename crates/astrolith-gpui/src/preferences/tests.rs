@@ -335,21 +335,18 @@ fn unavailable_embedded_preview_cannot_be_selected() {
 #[gpui_kit::test]
 fn saving_credentials_keeps_the_sheet_and_disables_apply(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::test::TestWindowExt;
-    let (handle, sheet) = cx.update(|cx| {
-        gpui_kit::init(cx);
-        gpui_kit::open_window(
-            gpui_kit::WindowOptions {
-                window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
-                    gpui_kit::Point::default(),
-                    gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| PreferencesSheet::new(window, cx)),
-        )
-        .expect("the test window opens")
-    });
+    cx.update(gpui_kit::init);
+    let (handle, sheet) = crate::open_test_window(
+        cx,
+        gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                gpui_kit::Point::default(),
+                gpui_kit::size(gpui_kit::px(1000.), gpui_kit::px(700.)),
+            ))),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| PreferencesSheet::new(window, cx)),
+    );
     let view = sheet.clone();
     sheet.update(cx, |sheet, cx| {
         sheet.credential_apply = Some(cx.spawn(async |_, _| std::future::pending::<()>().await));

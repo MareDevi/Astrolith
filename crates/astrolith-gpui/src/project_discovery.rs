@@ -6240,22 +6240,20 @@ mod tests {
         cx.update(|cx| {
             gpui_kit::init(cx);
             crate::runtime::init(cx).unwrap();
-            let mut project = None;
-            let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let document =
-                    cx.new(|cx| WorkspacePanel::new("document-panel", "Document", "", window, cx));
-                let navigation = cx.new(|cx| ProjectWorkspace::new(document.clone(), window, cx));
-                // Tests must never write to the real user recovery directory.
-                navigation.update(cx, |project, _| project.recovery = None);
-                project = Some(navigation.clone());
-                cx.new(|_| TestHost {
-                    navigation,
-                    document,
-                })
+        });
+        let (handle, host) = crate::open_test_window(cx, WindowOptions::default(), |window, cx| {
+            let document =
+                cx.new(|cx| WorkspacePanel::new("document-panel", "Document", "", window, cx));
+            let navigation = cx.new(|cx| ProjectWorkspace::new(document.clone(), window, cx));
+            // Tests must never write to the real user recovery directory.
+            navigation.update(cx, |project, _| project.recovery = None);
+            cx.new(|_| TestHost {
+                navigation,
+                document,
             })
-            .unwrap();
-            (handle.downcast::<Root>().unwrap(), project.unwrap())
-        })
+        });
+        let project = host.read_with(cx, |host, _| host.navigation.clone());
+        (handle.downcast::<Root>().unwrap(), project)
     }
     #[gpui_kit::test]
     fn availability_includes_view_state_and_configured_ide(cx: &mut TestAppContext) {
@@ -7956,27 +7954,29 @@ export const collections = {blog, dataAuthors};
         cx: &mut TestAppContext,
         source: &str,
     ) -> (WindowHandle<Root>, Entity<DocumentSession>) {
-        cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut session = None;
-            let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        cx.update(gpui_kit::init);
+        let source = source.to_owned();
+        let session = Rc::new(std::cell::RefCell::new(None));
+        let session_slot = session.clone();
+        let (handle, _) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
                 let identity = DocumentIdentity::new(
                     ProjectId::new("projection").unwrap(),
                     1,
                     SourcePath::new("src/posts/entry.md").unwrap(),
                 );
-                let created =
-                    cx.new(|cx| DocumentSession::new(identity, source.to_owned(), window, cx));
+                let created = cx.new(|cx| DocumentSession::new(identity, source, window, cx));
                 let writer = created.read(cx).writer.clone();
-                session = Some(created);
+                *session_slot.borrow_mut() = Some(created);
                 writer
-            })
-            .unwrap();
-            (
-                handle.downcast::<Root>().unwrap(),
-                session.expect("the workload session must exist"),
-            )
-        })
+            });
+        (
+            handle.downcast::<Root>().unwrap(),
+            session
+                .borrow_mut()
+                .take()
+                .expect("the workload session must exist"),
+        )
     }
 
     // Diagnostic only: test-platform CPU event dispatch plus frames, not native

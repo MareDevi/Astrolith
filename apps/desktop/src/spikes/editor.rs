@@ -239,8 +239,8 @@ mod tests {
             gpui_kit::init(cx);
             EditorSpike::bind_keys(cx);
         });
-        cx.update(|cx| {
-            let (handle, view) = gpui_kit::open_window(
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
@@ -251,9 +251,9 @@ mod tests {
                 cx,
                 |window, cx| cx.new(|cx| EditorSpike::new(window, cx)),
             )
-            .unwrap();
-            (handle.downcast::<Root>().unwrap(), view)
-        })
+        });
+        let (handle, view) = cx.foreground_executor().block_test(task).unwrap();
+        (handle.downcast::<Root>().unwrap(), view)
     }
 
     #[gpui_kit::test]

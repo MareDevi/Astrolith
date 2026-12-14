@@ -190,7 +190,7 @@ fn validate_ast_bounds(root: Node<'_>) -> Result<(), String> {
                 "TypeScript AST exceeds the supported depth of {MAX_AST_DEPTH}"
             ));
         }
-        for index in (0..node.child_count() as u32).rev() {
+        for index in (0..node.child_count()).rev() {
             if let Some(child) = node.child(index) {
                 pending.push((child, depth + 1));
             }

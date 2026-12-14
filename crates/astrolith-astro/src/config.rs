@@ -351,7 +351,7 @@ fn validate_ast_bounds(root: Node<'_>) -> Result<(), String> {
                 "TypeScript AST exceeds supported depth of {MAX_AST_DEPTH}"
             ));
         }
-        for index in (0..node.child_count() as u32).rev() {
+        for index in (0..node.child_count()).rev() {
             if let Some(child) = node.child(index) {
                 pending.push((child, depth + 1));
             }
@@ -1113,7 +1113,7 @@ fn reject_mutations(root: Node<'_>, source: &str) -> Result<(), String> {
 
 fn has_direct_token(node: Node<'_>, token_kind: &str) -> bool {
     (0..node.child_count()).any(|index| {
-        node.child(index as u32)
+        node.child(index)
             .is_some_and(|child| !child.is_named() && child.kind() == token_kind)
     })
 }

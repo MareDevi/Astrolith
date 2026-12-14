@@ -104,30 +104,28 @@ fn mount(
     cx.update(|cx| {
         gpui_kit::init(cx);
         runtime::init(cx).unwrap();
-        let surface = Arc::new(RecordingSurface::new());
-        let mut created = None;
-        let (handle, _host) =
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_window, cx| {
-                let panel = cx.new(|cx| PreviewPanel::with_surface(cx, surface.clone()));
-                panel.update(cx, |panel, cx| {
-                    panel.attach(
-                        backend,
-                        ProjectId::new("preview-test").unwrap(),
-                        PathBuf::from("/tmp/preview-test"),
-                        mapping(),
-                        cx,
-                    );
-                });
-                created = Some(panel.clone());
-                cx.new(|_cx| Host { panel })
-            })
-            .unwrap();
-        (
-            handle.downcast::<Root>().unwrap(),
-            created.unwrap(),
-            surface,
-        )
-    })
+    });
+    let surface = Arc::new(RecordingSurface::new());
+    let surface_for_window = surface.clone();
+    let (handle, host) = crate::open_test_window(
+        cx,
+        gpui_kit::WindowOptions::default(),
+        move |_window, cx| {
+            let panel = cx.new(|cx| PreviewPanel::with_surface(cx, surface_for_window));
+            panel.update(cx, |panel, cx| {
+                panel.attach(
+                    backend,
+                    ProjectId::new("preview-test").unwrap(),
+                    PathBuf::from("/tmp/preview-test"),
+                    mapping(),
+                    cx,
+                );
+            });
+            cx.new(|_cx| Host { panel })
+        },
+    );
+    let panel = host.read_with(cx, |host, _| host.panel.clone());
+    (handle.downcast::<Root>().unwrap(), panel, surface)
 }
 
 /// Serialize tests that drive the application service runtime.

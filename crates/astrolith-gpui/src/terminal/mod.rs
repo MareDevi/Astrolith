@@ -1718,17 +1718,19 @@ mod tests {
 
     #[gpui_kit::test]
     async fn painted_font_family_is_the_resolved_mono_face(cx: &mut TestAppContext) {
-        let mut panel = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                panel = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
+        cx.update(gpui_kit::init);
+        let panel_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let panel_ref = panel_slot.clone();
+        let (handle, _host) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+                *panel_ref.borrow_mut() = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
                 cx.new(|_| Host)
-            })
-            .unwrap()
-        });
+            });
         let handle = handle.downcast::<Root>().unwrap();
-        let panel = panel.expect("the panel is built with the window");
+        let panel = panel_slot
+            .borrow_mut()
+            .take()
+            .expect("the panel is built with the window");
         cx.update_window(handle.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 let metrics = panel.ensure_metrics(window, cx);
@@ -1748,17 +1750,19 @@ mod tests {
     #[gpui_kit::test]
     async fn hidden_terminal_backs_off_the_poll_loop(cx: &mut TestAppContext) {
         let root = tempfile::tempdir().unwrap();
-        let mut panel = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                panel = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
+        cx.update(gpui_kit::init);
+        let panel_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let panel_ref = panel_slot.clone();
+        let (handle, _host) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+                *panel_ref.borrow_mut() = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
                 cx.new(|_| Host)
-            })
-            .unwrap()
-        });
+            });
         let handle = handle.downcast::<Root>().unwrap();
-        let panel = panel.expect("the panel is built with the window");
+        let panel = panel_slot
+            .borrow_mut()
+            .take()
+            .expect("the panel is built with the window");
         cx.update_window(handle.into(), |_, _, cx| {
             panel.update(cx, |panel, cx| {
                 panel.attach(root.path(), cx);
@@ -1806,18 +1810,13 @@ mod tests {
     #[gpui_kit::test]
     async fn focused_terminal_renders_typed_command_echo(cx: &mut TestAppContext) {
         let root = tempfile::tempdir().unwrap();
-        let mut panel = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
-                panel = Some(terminal.clone());
-                cx.new(|_| TerminalHost(terminal))
-            })
-            .unwrap()
+        cx.update(gpui_kit::init);
+        let (handle, host) = crate::open_test_window(cx, WindowOptions::default(), |window, cx| {
+            let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
+            cx.new(|_| TerminalHost(terminal))
         });
         let handle = handle.downcast::<Root>().unwrap();
-        let panel = panel.expect("the panel is mounted");
+        let panel = host.read_with(cx, |host, _| host.0.clone());
         cx.update_window(handle.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.attach(root.path(), cx);
@@ -1862,18 +1861,13 @@ mod tests {
     #[gpui_kit::test]
     async fn exited_shell_keeps_its_output_visible(cx: &mut TestAppContext) {
         let root = tempfile::tempdir().unwrap();
-        let mut panel = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
-                panel = Some(terminal.clone());
-                cx.new(|_| TerminalHost(terminal))
-            })
-            .unwrap()
+        cx.update(gpui_kit::init);
+        let (handle, host) = crate::open_test_window(cx, WindowOptions::default(), |window, cx| {
+            let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
+            cx.new(|_| TerminalHost(terminal))
         });
         let handle = handle.downcast::<Root>().unwrap();
-        let panel = panel.expect("the panel is mounted");
+        let panel = host.read_with(cx, |host, _| host.0.clone());
         cx.update_window(handle.into(), |_, window, cx| {
             panel.update(cx, |panel, cx| {
                 panel.attach(root.path(), cx);
@@ -1932,17 +1926,19 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let root = tempfile::tempdir().unwrap();
-        let mut panel = None;
-        let (handle, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                panel = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
+        cx.update(gpui_kit::init);
+        let panel_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let panel_ref = panel_slot.clone();
+        let (handle, _host) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
+                *panel_ref.borrow_mut() = Some(cx.new(|cx| TerminalPanel::new(window, cx)));
                 cx.new(|_| Host)
-            })
-            .unwrap()
-        });
+            });
         let handle = handle.downcast::<Root>().unwrap();
-        let panel = panel.expect("the panel is built with the window");
+        let panel = panel_slot
+            .borrow_mut()
+            .take()
+            .expect("the panel is built with the window");
         cx.update_window(handle.into(), |_, _, cx| {
             panel.update(cx, |panel, cx| panel.attach(root.path(), cx));
         })

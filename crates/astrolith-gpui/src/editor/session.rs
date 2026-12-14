@@ -3535,25 +3535,28 @@ mod tests {
         source_path: &str,
         source: &str,
     ) -> (gpui_kit::AnyWindowHandle, Entity<DocumentSession>) {
-        let mut session = None;
-        let (window, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+        cx.update(gpui_kit::init);
+        let source_path = source_path.to_owned();
+        let source = source.to_owned();
+        let session = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let session_ref = session.clone();
+        let (window, _host) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), move |window, cx| {
                 let identity = DocumentIdentity::new(
                     ProjectId::new("projection").expect("a project id"),
                     1,
-                    SourcePath::new(source_path).expect("a source path"),
+                    SourcePath::new(&source_path).expect("a source path"),
                 );
-                session = Some(
-                    cx.new(|cx| DocumentSession::new(identity, source.to_owned(), window, cx)),
-                );
+                *session_ref.borrow_mut() =
+                    Some(cx.new(|cx| DocumentSession::new(identity, source, window, cx)));
                 cx.new(|_| Host)
-            })
-            .expect("a test window")
-        });
+            });
         (
             window,
-            session.expect("the session is built with the window"),
+            session
+                .borrow_mut()
+                .take()
+                .expect("the session is built with the window"),
         )
     }
 

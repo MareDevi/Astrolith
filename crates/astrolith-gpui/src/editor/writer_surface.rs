@@ -1300,14 +1300,6 @@ struct LayoutCanvas {
     painted: bool,
 }
 
-impl IntoElement for LayoutCanvas {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for LayoutCanvas {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1495,14 +1487,6 @@ struct CaretLayer {
     target: Option<CaretTarget>,
 }
 
-impl IntoElement for CaretLayer {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for CaretLayer {
     type RequestLayoutState = ();
     type PrepaintState = ();
@@ -1636,30 +1620,32 @@ mod tests {
         cx: &mut TestAppContext,
         source: &str,
     ) -> (WindowHandle<Root>, Entity<DocumentSession>) {
-        let mounted = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut session = None;
-            let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        cx.update(gpui_kit::init);
+        let source = source.to_owned();
+        let session = Rc::new(RefCell::new(None));
+        let session_ref = session.clone();
+        let (handle, _) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
                 let identity = DocumentIdentity::new(
                     ProjectId::new("window").unwrap(),
                     1,
                     SourcePath::new("src/posts/entry.md").unwrap(),
                 );
-                let created =
-                    cx.new(|cx| DocumentSession::new(identity, source.to_owned(), window, cx));
+                let created = cx.new(|cx| DocumentSession::new(identity, source, window, cx));
                 let writer = created.read(cx).writer.clone();
-                session = Some(created);
+                *session_ref.borrow_mut() = Some(created);
                 cx.new(|cx| WriterHost {
                     writer,
                     focus: cx.focus_handle(),
                 })
-            })
-            .unwrap();
-            (
-                handle.downcast::<Root>().unwrap(),
-                session.expect("the writer session must exist"),
-            )
-        });
+            });
+        let mounted = (
+            handle.downcast::<Root>().unwrap(),
+            session
+                .borrow_mut()
+                .take()
+                .expect("the writer session must exist"),
+        );
         cx.run_until_parked();
         mounted
     }

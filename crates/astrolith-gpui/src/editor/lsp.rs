@@ -1141,16 +1141,18 @@ mod tests {
                 peer,
             )
         });
-        let mut editor_slot = None;
-        let (window, _host) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                editor_slot = Some(cx.new(|cx| EditorState::new(window, cx)));
+        cx.update(gpui_kit::init);
+        let editor_slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let editor_ref = editor_slot.clone();
+        let (window, _host) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), move |window, cx| {
+                *editor_ref.borrow_mut() = Some(cx.new(|cx| EditorState::new(window, cx)));
                 cx.new(|_| Host)
-            })
-            .expect("a test window")
-        });
-        let editor = editor_slot.expect("the editor is built with the window");
+            });
+        let editor = editor_slot
+            .borrow_mut()
+            .take()
+            .expect("the editor is built with the window");
         let handle = client.handle();
         let support = ProviderSupport {
             hover: true,

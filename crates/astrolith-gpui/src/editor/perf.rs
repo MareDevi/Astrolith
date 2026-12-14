@@ -198,14 +198,6 @@ impl Element for BuildFrameElement {
     }
 }
 
-impl IntoElement for BuildFrameElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// Emit one named application-side span (change handler, parse wait, mode
 /// handler, driver action).
 pub(crate) fn span(event: &'static str, name: &str, elapsed: Duration) {

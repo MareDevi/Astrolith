@@ -2552,14 +2552,6 @@ struct SourceCanvas {
     rendered: Duration,
 }
 
-impl IntoElement for SourceCanvas {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for SourceCanvas {
     type RequestLayoutState = ();
     type PrepaintState = Duration;
@@ -2790,17 +2782,16 @@ mod tests {
         cx: &mut TestAppContext,
         source: &str,
     ) -> (WindowHandle<Root>, Entity<SourceSurface>) {
-        let mounted = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut mounted = None;
-            let (handle, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+        cx.update(gpui_kit::init);
+        let source = source.to_owned();
+        let (handle, host) =
+            crate::open_test_window(cx, WindowOptions::default(), move |window, cx| {
                 let identity = DocumentIdentity::new(
                     ProjectId::new("window").unwrap(),
                     1,
                     SourcePath::new("src/pages/index.astro").unwrap(),
                 );
-                let session =
-                    cx.new(|cx| DocumentSession::new(identity, source.to_owned(), window, cx));
+                let session = cx.new(|cx| DocumentSession::new(identity, source, window, cx));
                 session.update(cx, |session, cx| {
                     session.set_source_view(true, window, cx);
                 });
@@ -2809,16 +2800,14 @@ mod tests {
                 let surface = cx.new(|cx| {
                     SourceSurface::new(weak, editor, SharedString::from("astro"), window, cx)
                 });
-                mounted = Some(surface.clone());
                 cx.new(|cx| SourceHost {
                     _session: session,
                     surface,
                     focus: cx.focus_handle(),
                 })
-            })
-            .unwrap();
-            (handle.downcast::<Root>().unwrap(), mounted.unwrap())
-        });
+            });
+        let surface = host.read_with(cx, |host, _| host.surface.clone());
+        let mounted = (handle.downcast::<Root>().unwrap(), surface);
         cx.run_until_parked();
         mounted
     }

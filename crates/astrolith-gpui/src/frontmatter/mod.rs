@@ -25,7 +25,6 @@ use astrolith_document::{
 use astrolith_workspace::assets::{
     AssetCopyRequest, AssetLocation, asset_path, copy_asset, project_relative_path,
 };
-use chrono::NaiveDate;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme, Icon, Sizable, StyledExt,
@@ -40,6 +39,7 @@ use gpui_kit::{
     ObjectFit, PathPromptOptions, Render, SharedString, Subscription, TestSupportExt, Window, div,
     img, prelude::*, rems,
 };
+use jiff::civil::Date as CivilDate;
 
 use crate::editor::image_preview::{self, PreviewSource};
 use crate::runtime;
@@ -824,11 +824,12 @@ fn build_rows(
             textarea = Some(state);
         } else if control.kind == ControlKind::Date {
             let initial = editor.value(&control.path).and_then(|value| match value {
-                FrontmatterValue::String(text) => NaiveDate::parse_from_str(
-                    text.split(['T', ' ']).next().unwrap_or(&text),
-                    "%Y-%m-%d",
-                )
-                .ok(),
+                FrontmatterValue::String(text) => text
+                    .split(['T', ' '])
+                    .next()
+                    .unwrap_or(&text)
+                    .parse::<CivilDate>()
+                    .ok(),
                 _ => None,
             });
             let state = cx.new(|cx| {
@@ -843,7 +844,7 @@ fn build_rows(
                 &state,
                 move |this, _picker, event: &DatePickerEvent, cx| {
                     if let DatePickerEvent::Change(DateTime::Single(Some(value))) = event {
-                        this.apply_value(&path, &value.format("%Y-%m-%d").to_string(), cx);
+                        this.apply_value(&path, &value.date().to_string(), cx);
                     }
                 },
             ));

@@ -652,28 +652,20 @@ mod preview_tests {
     async fn typography_changes_leave_the_document_state_untouched(
         cx: &mut gpui_kit::TestAppContext,
     ) {
-        let (handle, panel, editor) = cx.update(|cx| {
-            gpui_kit::init(cx);
-            let mut panel = None;
-            let mut editor = None;
-            let (handle, _) =
-                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
-                    let state =
-                        cx.new(|cx| EditorState::new(window, cx).default_value("alpha\nbeta\n"));
-                    state.update(cx, |state, cx| state.set_selected_range(2..6, cx));
-                    let view = cx.new(|cx| {
-                        WorkspacePanel::new("document-panel", "Document", "", window, cx)
-                    });
-                    view.update(cx, |view, cx| {
-                        view.show_editor("doc.md".into(), state.clone(), None, cx)
-                    });
-                    panel = Some(view.clone());
-                    editor = Some(state);
-                    view
-                })
-                .unwrap();
-            (handle, panel.unwrap(), editor.unwrap())
-        });
+        cx.update(gpui_kit::init);
+        let (handle, panel) =
+            crate::open_test_window(cx, gpui_kit::WindowOptions::default(), |window, cx| {
+                let state =
+                    cx.new(|cx| EditorState::new(window, cx).default_value("alpha\nbeta\n"));
+                state.update(cx, |state, cx| state.set_selected_range(2..6, cx));
+                let view =
+                    cx.new(|cx| WorkspacePanel::new("document-panel", "Document", "", window, cx));
+                view.update(cx, |view, cx| {
+                    view.show_editor("doc.md".into(), state, None, cx)
+                });
+                view
+            });
+        let editor = panel.read_with(cx, |panel, _| panel.editor.clone().unwrap());
         let style = ProseStyle::new("Inter".into(), 22., 2.6, 900.);
         cx.update_window(handle, |_, window, cx| {
             panel.update(cx, |panel, cx| panel.set_prose_style(style.clone(), cx));

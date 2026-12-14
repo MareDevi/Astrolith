@@ -160,7 +160,7 @@ pub fn open(cx: &mut App) {
         .await
         .map_err(std::io::Error::other)
         .and_then(|result| result);
-        cx.update(|cx| {
+        let open_task = cx.update(|cx| {
             let (store, settings, warning) = match loaded {
                 Ok((store, settings, warning)) => {
                     if let Some(warning) = &warning {
@@ -193,7 +193,7 @@ pub fn open(cx: &mut App) {
                 &[],
             );
             let window_bounds = settings.window.and_then(restored_bounds);
-            let opened = gpui_kit::open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds,
                     window_min_size: Some(size(px(1000.), px(700.))),
@@ -204,21 +204,22 @@ pub fn open(cx: &mut App) {
                     window.set_window_title("Astrolith");
                     cx.new(|cx| Shell::new(settings, store, warning, window, cx))
                 },
-            );
-            match opened {
-                Ok((window_handle, shell)) => {
-                    tracing::info!("main window opened");
-                    let _ = window_handle.update(cx, |_, window, cx| {
-                        shell.update(cx, |shell, cx| {
-                            shell.begin(startup, listener, window, cx)
-                        })
-                    });
-                }
-                Err(error) => {
-                    tracing::error!(error = %format_args!("{error:#}"), "could not open the main window");
-                    eprintln!("Could not open Astrolith: {error:#}");
-                    cx.quit();
-                }
+            )
+        });
+        let opened = open_task.await;
+        cx.update(|cx| match opened {
+            Ok((window_handle, shell)) => {
+                tracing::info!("main window opened");
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.begin(startup, listener, window, cx)
+                    })
+                });
+            }
+            Err(error) => {
+                tracing::error!(error = %format_args!("{error:#}"), "could not open the main window");
+                eprintln!("Could not open Astrolith: {error:#}");
+                cx.quit();
             }
         });
     })
@@ -6077,21 +6078,20 @@ mod tests {
             gpui_kit::init(cx);
             runtime::init(cx).unwrap();
             commands::bind_keys(cx);
-            let (handle, view) = gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Point::default(),
-                        size(px(width), px(height)),
-                    ))),
-                    window_min_size: Some(size(px(1000.), px(700.))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| Shell::new(settings, None, None, window, cx)),
-            )
-            .unwrap();
-            (handle.downcast::<Root>().unwrap(), view)
-        })
+        });
+        let (handle, view) = crate::open_test_window(
+            cx,
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(width), px(height)),
+                ))),
+                window_min_size: Some(size(px(1000.), px(700.))),
+                ..Default::default()
+            },
+            |window, cx| cx.new(|cx| Shell::new(settings, None, None, window, cx)),
+        );
+        (handle.downcast::<Root>().unwrap(), view)
     }
 
     #[gpui_kit::test]

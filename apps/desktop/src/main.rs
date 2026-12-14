@@ -106,31 +106,37 @@ fn main() {
                 }
 
                 if layout_spike {
-                    if let Err(error) =
+                    let task =
                         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                             window.set_window_title("Astrolith · Layout spike");
                             cx.new(|cx| spikes::layout::LayoutSpike::new(window, cx))
-                        })
-                    {
-                        tracing::error!(error = %format_args!("{error:#}"), "could not open the layout spike");
-                        eprintln!("Could not open the layout spike: {error:#}");
-                        std::process::exit(1);
-                    }
+                        });
+                    cx.spawn(async move |_| {
+                        if let Err(error) = task.await {
+                            tracing::error!(error = %format_args!("{error:#}"), "could not open the layout spike");
+                            eprintln!("Could not open the layout spike: {error:#}");
+                            std::process::exit(1);
+                        }
+                    })
+                    .detach();
                     return;
                 }
 
                 if editor_spike {
                     spikes::editor::EditorSpike::bind_keys(cx);
-                    if let Err(error) =
+                    let task =
                         gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                             window.set_window_title("Astrolith · Editor spike");
                             cx.new(|cx| spikes::editor::EditorSpike::new(window, cx))
-                        })
-                    {
-                        tracing::error!(error = %format_args!("{error:#}"), "could not open the editor spike");
-                        eprintln!("Could not open the editor spike: {error:#}");
-                        std::process::exit(1);
-                    }
+                        });
+                    cx.spawn(async move |_| {
+                        if let Err(error) = task.await {
+                            tracing::error!(error = %format_args!("{error:#}"), "could not open the editor spike");
+                            eprintln!("Could not open the editor spike: {error:#}");
+                            std::process::exit(1);
+                        }
+                    })
+                    .detach();
                     return;
                 }
             }
