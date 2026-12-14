@@ -1349,6 +1349,12 @@ impl ProjectWorkspace {
             .update(cx, |browser, cx| browser.sync_root(root, refresh, cx));
     }
 
+    /// Expand and reveal `path` inside the Build file explorer.
+    pub(crate) fn reveal_in_file_browser(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.file_browser
+            .update(cx, |browser, cx| browser.reveal_path(path, cx));
+    }
+
     /// Collection identities and their generated schemas for the preferences pane.
     ///
     /// Schema keys cover collections discovered after the manifest; the union is

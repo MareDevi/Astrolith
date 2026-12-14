@@ -11,6 +11,7 @@ yet.
 | Command | Shortcut |
 | --- | --- |
 | Open file… | Ctrl+O |
+| Quick open… | Ctrl+E |
 | Open project… | Ctrl+Shift+O |
 | New file | Ctrl+N |
 | Save | Ctrl+S |
@@ -40,6 +41,7 @@ Switching modes keeps the open document, its caret, selection and history.
 | Toggle inspector | Ctrl+2 |
 | Toggle preview | Ctrl+Alt+P |
 | Toggle terminal | Ctrl+` |
+| Toggle problems | Ctrl+Shift+D |
 | Toggle word wrap | Alt+Z |
 | Focus document | Ctrl+0 |
 | Enter full screen | F11 |
@@ -55,6 +57,7 @@ Full screen is also available from the View menu and the command palette.
 | Find next | Ctrl+G |
 | Find previous | Ctrl+Shift+G |
 | Go to line… | Ctrl+Alt+G |
+| Search in project… | Ctrl+Shift+E |
 | Content Finder… | Ctrl+Shift+K |
 | Select next occurrence | Ctrl+D |
 | Add cursors at line ends | Ctrl+Shift+L |
@@ -72,6 +75,10 @@ the pinned editor API. See [Linux limits](guide.md#14-linux-limits-and-known-gap
 | --- | --- |
 | Show completions | Ctrl+Space |
 | Go to definition | F12 |
+| Find references | Shift+F12 |
+| Go to symbol… | Ctrl+Shift+R |
+| Rename symbol… | F2 |
+| Format document | Alt+Shift+F |
 | Show code actions | Ctrl+. |
 | Move line up | Alt+Up |
 | Move line down | Alt+Down |
@@ -115,7 +122,8 @@ toggle in Markdown, the component builder in MDX.
 The following commands are available from menus, the palette, the toolbar or
 context menus but have no default key binding:
 
-- Open recent projects, Reload collections, Toggle source control
+- Open recent projects, Reload collections, Toggle source control, Restart
+  language server
 - Close other tabs, Close tabs to the right, Close all tabs
 - Duplicate file, Rename or move file…, Move file to Trash…, Reveal in file
   manager, Copy absolute path, Copy project-relative path

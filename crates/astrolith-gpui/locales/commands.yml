@@ -219,6 +219,38 @@ commands:
       en: "Go to line…"
       zh-CN: "转到行…"
       ja: "行へ移動…"
+    quick_open:
+      en: "Quick open…"
+      zh-CN: "快速打开…"
+      ja: "クイックオープン…"
+    search_in_project:
+      en: "Search in project…"
+      zh-CN: "在项目中搜索…"
+      ja: "プロジェクト内を検索…"
+    go_to_symbol:
+      en: "Go to symbol…"
+      zh-CN: "转到符号…"
+      ja: "シンボルへ移動…"
+    toggle_problems:
+      en: "Toggle problems"
+      zh-CN: "切换问题面板"
+      ja: "問題パネルを切り替え"
+    find_references:
+      en: "Find references"
+      zh-CN: "查找引用"
+      ja: "参照を検索"
+    rename_symbol:
+      en: "Rename symbol…"
+      zh-CN: "重命名符号…"
+      ja: "シンボルの名前を変更…"
+    format_document:
+      en: "Format document"
+      zh-CN: "格式化文档"
+      ja: "ドキュメントをフォーマット"
+    restart_language_server:
+      en: "Restart language server"
+      zh-CN: "重启语言服务器"
+      ja: "言語サーバーを再起動"
     content_finder:
       en: "Content finder…"
       zh-CN: "内容查找器…"

@@ -19,13 +19,22 @@ use crate::{
         content_finder::{self, FinderEntry},
         copyedit::CopyeditConfig,
         header::{DocumentHeader, LibraryRequested, WorkspaceCommandRequested},
+        lsp::DocumentSymbolEntry,
         rendered::RenderedDocument,
-        session::SessionChanged,
+        session::{LspStatus, SessionChanged},
         writer_chrome::{ChromeVisibility, TypedCharacters},
     },
     file::{DocumentSource, read_document},
     frontmatter::{FrontmatterDocument, FrontmatterEdit, FrontmatterForm},
     help::{self, HelpSurface},
+    ide::{
+        bottom_panel::{BottomPanelTab, BuildBottomPanel, BuildBottomPanelEvent},
+        breadcrumbs::{BREADCRUMBS_HEIGHT_REM, render_breadcrumbs},
+        enclosing_symbol,
+        quick_open::QuickOpenDialog,
+        status_bar::{BuildStatusBarActions, BuildStatusBarData, render_build_status_bar},
+        symbol_picker::SymbolPickerDialog,
+    },
     layout::{
         panels::WorkspacePanel,
         state::{LayoutState, PanelKind},
@@ -377,7 +386,15 @@ pub(crate) struct Shell {
     embedded_failure: Option<String>,
     /// Project terminal, retained while its dock is hidden.
     terminal: Entity<TerminalPanel>,
-    terminal_panel: Entity<WorkspacePanel>,
+    /// Unified Build-mode bottom dock (Terminal, Problems, Search, References).
+    bottom_panel: Entity<BuildBottomPanel>,
+    /// Cached LSP document symbols for the active Build file's breadcrumbs.
+    breadcrumb_symbols_path: Option<PathBuf>,
+    breadcrumb_symbols: Vec<DocumentSymbolEntry>,
+    breadcrumb_symbols_task: Option<Task<()>>,
+    /// In-flight Find References / Rename tasks.
+    references_task: Option<Task<()>>,
+    rename_task: Option<Task<()>>,
     /// Horizontal position of the Build buffer tabs.
     build_tabs: ScrollHandle,
     palette: Entity<CommandPalette>,
@@ -550,11 +567,8 @@ impl Shell {
         });
         let embedded_center_active = false;
         let terminal = cx.new(|cx| TerminalPanel::new(window, cx));
-        let terminal_panel = cx.new(|cx| {
-            WorkspacePanel::new("terminal-panel", "", "", window, cx)
-                .with_placeholders(Some("shell.panel.terminal"), Some("shell.empty.terminal"))
-        });
-        terminal_panel.update(cx, |panel, cx| panel.set_view(terminal.clone().into(), cx));
+        let bottom_panel =
+            cx.new(|cx| BuildBottomPanel::new(terminal.clone(), project.clone(), window, cx));
         let (dock, skin) = DockSkin::dock_area("astrolith-workspace", Some(1), window, cx);
         let initial_center = center_layout_for(
             &document,
@@ -700,10 +714,27 @@ impl Shell {
         // Project load, entry activation and watcher refreshes notify the
         // workspace without emitting a text-edit event; the preview panel must
         // still attach on open and follow the active entry.
+        subscriptions.push(cx.subscribe_in(
+            &bottom_panel,
+            window,
+            |this, _, event: &BuildBottomPanelEvent, window, cx| match event {
+                BuildBottomPanelEvent::CloseRequested => {
+                    let height = this.active_layout(this.mode).preview_height;
+                    this.set_preview_visible(false, height, window, cx);
+                    cx.notify();
+                }
+                BuildBottomPanelEvent::ActiveTabChanged(_) => {
+                    this.sync_terminal_activity(window, cx);
+                    this.menus_dirty = true;
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.observe(&project, |this, project, cx| {
             this.sync_preview(cx);
             this.track_active_entry(cx);
             this.refresh_component_builder(&project, cx);
+            this.refresh_breadcrumb_symbols(cx);
             // Collections, availability and the active document all live in the
             // project; the menu model follows its notifications.
             this.menus_dirty = true;
@@ -911,7 +942,12 @@ impl Shell {
             preview_unavailable_reason,
             embedded_failure: None,
             terminal,
-            terminal_panel,
+            bottom_panel,
+            breadcrumb_symbols_path: None,
+            breadcrumb_symbols: Vec::new(),
+            breadcrumb_symbols_task: None,
+            references_task: None,
+            rename_task: None,
             build_tabs: ScrollHandle::new(),
             palette,
             palette_focus: cx.focus_handle().tab_stop(true),
@@ -2052,7 +2088,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let panel = if self.mode == WorkspaceMode::Build {
-            panel_handle(self.terminal_panel.clone())
+            panel_handle(self.bottom_panel.clone())
         } else {
             panel_handle(self.preview_panel.clone())
         };
@@ -2089,8 +2125,9 @@ impl Shell {
     /// Hiding the dock, or leaving Build, drops it to the slow cadence so a
     /// hidden shell is not a repaint source; the exit is still noticed.
     fn sync_terminal_activity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active =
-            self.mode == WorkspaceMode::Build && self.dock.read(cx).has_dock(DockPlacement::Bottom);
+        let active = self.mode == WorkspaceMode::Build
+            && self.dock.read(cx).has_dock(DockPlacement::Bottom)
+            && self.bottom_panel.read(cx).active_tab() == BottomPanelTab::Terminal;
         let terminal_focused = self.terminal.read(cx).has_focus(window);
         let became_active = self
             .terminal
@@ -2518,10 +2555,11 @@ impl Shell {
             &self.preview_panel,
             &self.rendered_panel,
             &self.embedded_panel,
-            &self.terminal_panel,
         ] {
             panel.update(cx, |panel, cx| panel.retranslate(cx));
         }
+        self.bottom_panel
+            .update(cx, |panel, cx| panel.retranslate(window, cx));
         // The commit input caches its placeholder inside its own state.
         if let Some(message) = self.git_message.clone() {
             message.update(cx, |message, cx| {
@@ -2710,7 +2748,7 @@ impl Shell {
     }
 
     /// Bottom edge of all visible top chrome in outer window coordinates.
-    fn chrome_bottom(&self, window: &Window) -> Pixels {
+    fn chrome_bottom(&self, window: &Window, cx: &App) -> Pixels {
         let rem = window.rem_size();
         let frame = Self::window_frame_insets(window);
         let chrome_hidden = self.chrome.is_hidden() && self.warning.is_none();
@@ -2724,7 +2762,12 @@ impl Shell {
                 rems(crate::editor::header::RAIL_HEIGHT_REM).to_pixels(rem) + px(1.)
             }
             WorkspaceMode::Build if !chrome_hidden => {
-                rems(BUILD_TAB_STRIP_HEIGHT_REM).to_pixels(rem)
+                let breadcrumbs = if self.project.read(cx).active_relative_source().is_some() {
+                    rems(BREADCRUMBS_HEIGHT_REM).to_pixels(rem)
+                } else {
+                    px(0.)
+                };
+                rems(BUILD_TAB_STRIP_HEIGHT_REM).to_pixels(rem) + breadcrumbs
             }
             WorkspaceMode::Build | WorkspaceMode::Preview => px(0.),
         };
@@ -2732,14 +2775,14 @@ impl Shell {
     }
 
     /// Top edge of a floating sheet, inset below the visible chrome.
-    fn sheet_top(&self, window: &Window) -> Pixels {
-        self.chrome_bottom(window) + window.rem_size()
+    fn sheet_top(&self, window: &Window, cx: &App) -> Pixels {
+        self.chrome_bottom(window, cx) + window.rem_size()
     }
 
     /// Top of the modal backdrop: flush with the bottom of visible chrome so
     /// title-bar, document-header and build-tab controls stay directly usable.
-    fn dismiss_top(&self, window: &Window) -> Pixels {
-        self.chrome_bottom(window)
+    fn dismiss_top(&self, window: &Window, cx: &App) -> Pixels {
+        self.chrome_bottom(window, cx)
     }
 
     /// One width for every floating sheet, clamped to the visible frame.
@@ -3275,7 +3318,7 @@ impl Shell {
             .id("git-inspector-surface")
             .test_support()
             .absolute()
-            .top(self.sheet_top(window))
+            .top(self.sheet_top(window, cx))
             .right(right)
             .bottom(frame.bottom + inset)
             .w(width)
@@ -3311,7 +3354,7 @@ impl Shell {
                         .absolute()
                         .left(frame.left)
                         .right(frame.right)
-                        .top(self.dismiss_top(window))
+                        .top(self.dismiss_top(window, cx))
                         .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
@@ -3332,15 +3375,340 @@ impl Shell {
     /// dock hidden; the command must not then toggle it closed. Inside Build
     /// the command is the ordinary bottom-dock toggle, with no mode change.
     fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_bottom_panel_tab(BottomPanelTab::Terminal, window, cx);
+    }
+
+    fn toggle_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_bottom_panel_tab(BottomPanelTab::Problems, window, cx);
+    }
+
+    fn open_bottom_panel_tab(
+        &mut self,
+        tab: BottomPanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.mode != WorkspaceMode::Build {
             self.set_mode(WorkspaceMode::Build, window, cx);
-            if !self.dock.read(cx).has_dock(DockPlacement::Bottom) {
-                let height = self.active_layout(self.mode).preview_height;
-                self.set_preview_visible(true, height, window, cx);
+        }
+        if !self.dock.read(cx).has_dock(DockPlacement::Bottom) {
+            let height = self.active_layout(self.mode).preview_height;
+            self.set_preview_visible(true, height, window, cx);
+        }
+        self.bottom_panel
+            .update(cx, |panel, cx| panel.set_active_tab(tab, window, cx));
+        self.sync_terminal_activity(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_bottom_panel_tab(
+        &mut self,
+        tab: BottomPanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mode != WorkspaceMode::Build {
+            self.open_bottom_panel_tab(tab, window, cx);
+            return;
+        }
+        let visible = self.dock.read(cx).has_dock(DockPlacement::Bottom);
+        let active_tab = self.bottom_panel.read(cx).active_tab();
+        if visible && active_tab == tab {
+            self.toggle_bottom_dock(window, cx);
+        } else {
+            self.open_bottom_panel_tab(tab, window, cx);
+        }
+    }
+
+    fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_bottom_panel_tab(BottomPanelTab::Search, window, cx);
+        self.bottom_panel
+            .update(cx, |panel, cx| panel.focus_search(window, cx));
+    }
+
+    fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prepare_dialog(window, cx) {
+            return;
+        }
+        let Some(root) = self.project.read(cx).project_root() else {
+            self.file_status = tr!("shell.file.open_project_first");
+            cx.notify();
+            return;
+        };
+        let open_paths: std::collections::HashSet<String> = self
+            .project
+            .read(cx)
+            .open_tabs()
+            .iter()
+            .filter_map(|tab| tab.path.strip_prefix(&root).ok())
+            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let owner = cx.weak_entity();
+        let on_confirm = Rc::new(move |path: PathBuf, window: &mut Window, cx: &mut App| {
+            window.close_dialog(cx);
+            let _ = owner.update(cx, |this, cx| {
+                if this.mode != WorkspaceMode::Build {
+                    this.set_mode(WorkspaceMode::Build, window, cx);
+                }
+                this.project.update(cx, |project, cx| {
+                    project.open_location(path, None, window, cx)
+                });
+            });
+        });
+        let dialog_view =
+            cx.new(|cx| QuickOpenDialog::new(root, open_paths, on_confirm, window, cx));
+        let focus_view = dialog_view.clone();
+        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let viewport = window.viewport_size();
+        let width = px((f32::from(viewport.width) - 48.).clamp(0., 640.));
+        let height = px((f32::from(viewport.height) - 96.).clamp(0., 440.));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let return_focus = return_focus.clone();
+            dialog
+                .title(tr!("shell.ide.quick_open_title"))
+                .w(width)
+                .h(height)
+                .max_h(height)
+                .child(dialog_view.clone())
+                .on_close(move |_, window, cx| return_focus.focus(window, cx))
+        });
+        focus_view.update(cx, |dialog, cx| dialog.focus(window, cx));
+    }
+
+    fn open_symbol_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prepare_dialog(window, cx) {
+            return;
+        }
+        let Some(active_path) = self.project.read(cx).active_path() else {
+            return;
+        };
+        let request = self.project.read(cx).request_active_document_symbols(cx);
+        let owner = cx.weak_entity();
+        let on_confirm = Rc::new(
+            move |position: lsp_types::Position, window: &mut Window, cx: &mut App| {
+                window.close_dialog(cx);
+                let _ = owner.update(cx, |this, cx| {
+                    this.project.update(cx, |project, cx| {
+                        project.open_location(active_path.clone(), Some(position), window, cx)
+                    });
+                });
+            },
+        );
+        let dialog_view = cx.new(|cx| SymbolPickerDialog::new(request, on_confirm, window, cx));
+        let focus_view = dialog_view.clone();
+        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        let viewport = window.viewport_size();
+        let width = px((f32::from(viewport.width) - 48.).clamp(0., 600.));
+        let height = px((f32::from(viewport.height) - 96.).clamp(0., 420.));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let return_focus = return_focus.clone();
+            dialog
+                .title(tr!("shell.ide.symbol_picker_title"))
+                .w(width)
+                .h(height)
+                .max_h(height)
+                .child(dialog_view.clone())
+                .on_close(move |_, window, cx| return_focus.focus(window, cx))
+        });
+        focus_view.update(cx, |dialog, cx| dialog.focus(window, cx));
+    }
+
+    fn find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.project.read(cx).request_active_references(cx) else {
+            self.file_status = tr!("shell.ide.references_unavailable");
+            cx.notify();
+            return;
+        };
+        self.open_bottom_panel_tab(BottomPanelTab::References, window, cx);
+        let symbol_hint = self.project.read(cx).active_relative_source();
+        self.bottom_panel.update(cx, |panel, cx| {
+            panel.set_references_loading(symbol_hint.clone(), cx);
+        });
+        self.references_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.references_task = None;
+                shell.bottom_panel.update(cx, |panel, cx| {
+                    panel.set_references_results(symbol_hint, result, cx);
+                });
+            });
+        }));
+    }
+
+    fn rename_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prepare_dialog(window, cx) {
+            return;
+        }
+        let Some(prepare) = self.project.read(cx).request_active_prepare_rename(cx) else {
+            self.file_status = tr!("shell.ide.rename_unavailable");
+            cx.notify();
+            return;
+        };
+        let return_focus = window.focused(cx).unwrap_or_else(|| self.focus.clone());
+        self.rename_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let prepared = prepare.await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.rename_task = None;
+                match prepared {
+                    Ok(Some(prep)) => {
+                        shell.open_rename_dialog(prep.placeholder, return_focus, window, cx);
+                    }
+                    Ok(None) => {
+                        shell.file_status = tr!("shell.ide.rename_unavailable");
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        shell.file_status = tr!("shell.ide.rename_failed", error = error);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_rename_dialog(
+        &mut self,
+        initial: String,
+        return_focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial)
+                .placeholder(tr!("shell.ide.rename_placeholder"))
+        });
+        let focus_input = input.clone();
+        let owner = cx.weak_entity();
+        let submit: crate::ide::status_bar::StatusAction = {
+            let input = input.clone();
+            let owner = owner.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                let new_name = input.read(cx).value().trim().to_owned();
+                if new_name.is_empty() {
+                    return;
+                }
+                window.close_dialog(cx);
+                let _ = owner.update(cx, |shell, cx| {
+                    let Some(request) = shell.project.read(cx).request_active_rename(new_name, cx)
+                    else {
+                        shell.file_status = tr!("shell.ide.rename_unavailable");
+                        cx.notify();
+                        return;
+                    };
+                    shell.rename_task = Some(cx.spawn_in(window, async move |this, cx| {
+                        let result = request.await;
+                        let _ = this.update_in(cx, |shell, window, cx| {
+                            shell.rename_task = None;
+                            match result {
+                                Ok(Some(edit)) => {
+                                    let count = shell.project.update(cx, |project, cx| {
+                                        project.apply_workspace_edit(edit, window, cx)
+                                    });
+                                    shell.file_status = if count > 0 {
+                                        tr!("shell.ide.rename_done", count = count)
+                                    } else {
+                                        tr!("shell.ide.rename_no_changes")
+                                    };
+                                }
+                                Ok(None) => {
+                                    shell.file_status = tr!("shell.ide.rename_no_changes");
+                                }
+                                Err(error) => {
+                                    shell.file_status =
+                                        tr!("shell.ide.rename_failed", error = error);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }));
+                });
+            })
+        };
+        let input_sub = cx.subscribe_in(&input, window, {
+            let submit = submit.clone();
+            move |_, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    submit(window, cx);
+                }
+            }
+        });
+        self._subscriptions.push(input_sub);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let ok_submit = submit.clone();
+            let confirm_submit = submit.clone();
+            let return_focus = return_focus.clone();
+            dialog
+                .title(tr!("shell.ide.rename_title"))
+                .on_ok(move |_, window, cx| {
+                    ok_submit(window, cx);
+                    true
+                })
+                .on_close(move |_, window, cx| return_focus.focus(window, cx))
+                .child(Input::new(&input).aria_label(tr!("shell.ide.rename_placeholder")))
+                .footer(crate::ui::dialog_footer([
+                    Button::new("rename-symbol-cancel")
+                        .label(tr!("shell.ide.rename_cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    Button::new("rename-symbol-confirm")
+                        .primary()
+                        .label(tr!("shell.ide.rename_confirm"))
+                        .on_click(move |_, window, cx| confirm_submit(window, cx))
+                        .into_any_element(),
+                ]))
+        });
+        focus_input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn refresh_breadcrumb_symbols(&mut self, cx: &mut Context<Self>) {
+        if self.mode != WorkspaceMode::Build {
+            self.breadcrumb_symbols_path = None;
+            self.breadcrumb_symbols.clear();
+            self.breadcrumb_symbols_task = None;
+            return;
+        }
+        let active = self.project.read(cx).active_path();
+        if active.is_none() {
+            self.breadcrumb_symbols_path = None;
+            self.breadcrumb_symbols.clear();
+            self.breadcrumb_symbols_task = None;
+            return;
+        }
+        if active == self.breadcrumb_symbols_path && !self.breadcrumb_symbols.is_empty() {
+            return;
+        }
+        let (status, _) = self.project.read(cx).active_lsp_status(cx);
+        if status != LspStatus::Ready {
+            if active != self.breadcrumb_symbols_path {
+                self.breadcrumb_symbols_path = active;
+                self.breadcrumb_symbols.clear();
             }
             return;
         }
-        self.toggle_bottom_dock(window, cx);
+        let Some(request) = self.project.read(cx).request_active_document_symbols(cx) else {
+            self.breadcrumb_symbols_path = active;
+            self.breadcrumb_symbols.clear();
+            return;
+        };
+        let target = active.clone();
+        self.breadcrumb_symbols_path = active;
+        self.breadcrumb_symbols_task = Some(cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.breadcrumb_symbols_task = None;
+                if shell.breadcrumb_symbols_path != target {
+                    return;
+                }
+                if let Ok(symbols) = result {
+                    shell.breadcrumb_symbols = symbols;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Toggle Build's bottom dock (the terminal) without touching the mode.
@@ -3464,7 +3832,7 @@ impl Shell {
             .id("frontmatter-inspector-surface")
             .test_support()
             .absolute()
-            .top(self.sheet_top(window))
+            .top(self.sheet_top(window, cx))
             .right(right)
             .bottom(frame.bottom + inset)
             .w(width)
@@ -3507,7 +3875,7 @@ impl Shell {
                         .absolute()
                         .left(frame.left)
                         .right(frame.right)
-                        .top(self.dismiss_top(window))
+                        .top(self.dismiss_top(window, cx))
                         .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
@@ -3547,7 +3915,7 @@ impl Shell {
             .test_support()
             .absolute()
             .left(left)
-            .top(self.sheet_top(window))
+            .top(self.sheet_top(window, cx))
             .bottom(frame.bottom + inset)
             .w(width)
             .occlude()
@@ -3575,7 +3943,7 @@ impl Shell {
                         .absolute()
                         .left(frame.left)
                         .right(frame.right)
-                        .top(self.dismiss_top(window))
+                        .top(self.dismiss_top(window, cx))
                         .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
@@ -3864,6 +4232,7 @@ impl Shell {
             CommandId::TogglePreview => self.toggle_panel(PanelKind::Preview, window, cx),
             CommandId::ToggleSourceControl => self.toggle_git(window, cx),
             CommandId::ToggleTerminal => self.toggle_terminal(window, cx),
+            CommandId::ToggleProblems => self.toggle_problems(window, cx),
             CommandId::StartPreview => self.preview.update(cx, |preview, cx| preview.start(cx)),
             CommandId::StopPreview => self.preview.update(cx, |preview, cx| preview.stop(cx)),
             CommandId::RestartPreview => self.preview.update(cx, |preview, cx| preview.restart(cx)),
@@ -3914,6 +4283,21 @@ impl Shell {
             CommandId::GoToLine => {
                 self.project
                     .update(cx, |project, cx| project.open_go_to_line_dialog(window, cx));
+            }
+            CommandId::QuickOpen => self.open_quick_open(window, cx),
+            CommandId::SearchInProject => self.open_project_search(window, cx),
+            CommandId::GoToSymbol => self.open_symbol_picker(window, cx),
+            CommandId::FindReferences => self.find_references(window, cx),
+            CommandId::RenameSymbol => self.rename_symbol(window, cx),
+            CommandId::FormatDocument => {
+                self.project
+                    .update(cx, |project, cx| project.format_active_document(window, cx));
+            }
+            CommandId::RestartLanguageServer => {
+                self.project
+                    .update(cx, |project, cx| project.restart_active_lsp(cx));
+                self.file_status = tr!("shell.ide.lsp_restarting");
+                cx.notify();
             }
             CommandId::SelectNextOccurrence => {
                 self.project
@@ -4746,6 +5130,7 @@ fn command_icon(command: CommandId) -> IconName {
         CommandId::TogglePreview => IconName::PanelBottom,
         CommandId::ToggleSourceControl => IconName::GitBranch,
         CommandId::ToggleTerminal => IconName::Terminal,
+        CommandId::ToggleProblems => IconName::TriangleAlert,
         CommandId::StartPreview => IconName::Play,
         CommandId::StopPreview => IconName::Square,
         CommandId::RestartPreview => IconName::RefreshCw,
@@ -4758,6 +5143,13 @@ fn command_icon(command: CommandId) -> IconName {
         CommandId::FindPreviousMatch => IconName::ChevronUp,
         CommandId::CloseFind => IconName::X,
         CommandId::GoToLine => IconName::ListOrdered,
+        CommandId::QuickOpen => IconName::FileSearch,
+        CommandId::SearchInProject => IconName::Search,
+        CommandId::GoToSymbol => IconName::List,
+        CommandId::FindReferences => IconName::FileSearch,
+        CommandId::RenameSymbol => IconName::SquarePen,
+        CommandId::FormatDocument => IconName::FileCode,
+        CommandId::RestartLanguageServer => IconName::RefreshCw,
         CommandId::OpenContentFinder => IconName::FileSearch,
         CommandId::SelectNextOccurrence => IconName::TextCursor,
         CommandId::CursorsAtLineEnds => IconName::List,
@@ -5005,38 +5397,166 @@ impl Render for Shell {
         let status_presence = Presence::new("file-status-presence", show_file_status)
             .transition(status_transition)
             .sample(window, cx);
-        let file_status = (show_file_status || status_presence.progress > 0.).then(|| {
-            let mut bar = StatusBar::new().left(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(file_status.clone()),
-            );
-            if show_file_status {
-                bar = bar.right(
-                    Button::new("file-status-dismiss")
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::X)
-                        .tooltip(tr!("shell.file.dismiss_status"))
-                        .on_click(cx.listener(|this, _, _, cx| {
+        let file_status_bar = if self.mode == WorkspaceMode::Build {
+            let project = self.project.read(cx);
+            let git = project.git_status().and_then(|res| res.ok());
+            let (error_count, warning_count) = project.diagnostic_counts();
+            let (lsp_status, lsp_server_id) = project.active_lsp_status(cx);
+            let editor = project
+                .active_session(cx)
+                .map(|session| session.read(cx).status_snapshot(cx));
+            let problems_open = self.dock.read(cx).has_dock(DockPlacement::Bottom)
+                && self.bottom_panel.read(cx).active_tab() == BottomPanelTab::Problems;
+            let data = BuildStatusBarData {
+                git_branch: git
+                    .as_ref()
+                    .and_then(|g| g.branch.clone().or_else(|| g.head.clone())),
+                git_ahead: git.as_ref().map_or(0, |g| g.ahead),
+                git_behind: git.as_ref().map_or(0, |g| g.behind),
+                git_dirty: git.as_ref().map_or(0, |g| g.paths.len()),
+                git_open: self.git_open,
+                error_count,
+                warning_count,
+                problems_open,
+                lsp_status,
+                lsp_server_id,
+                editor,
+                file_status: SharedString::from(file_status),
+            };
+            let owner = cx.weak_entity();
+            let actions = BuildStatusBarActions {
+                on_toggle_git: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| this.toggle_git(window, cx));
+                    })
+                },
+                on_toggle_problems: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| this.toggle_problems(window, cx));
+                    })
+                },
+                on_restart_lsp: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.execute(CommandId::RestartLanguageServer, window, cx)
+                        });
+                    })
+                },
+                on_dismiss_status: {
+                    let owner = owner.clone();
+                    Rc::new(move |_, cx| {
+                        let _ = owner.update(cx, |this, cx| {
                             this.file_status.clear();
                             cx.notify();
-                        })),
+                        });
+                    })
+                },
+                on_go_to_line: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner
+                            .update(cx, |this, cx| this.execute(CommandId::GoToLine, window, cx));
+                    })
+                },
+                on_set_indentation: {
+                    let owner = owner.clone();
+                    Rc::new(move |tab_size, hard_tabs, _, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            if let Some(session) = this.project.read(cx).active_session(cx) {
+                                session.update(cx, |session, cx| {
+                                    session.set_indentation(tab_size, hard_tabs, cx)
+                                });
+                                cx.notify();
+                            }
+                        });
+                    })
+                },
+                on_toggle_word_wrap: {
+                    let owner = owner.clone();
+                    Rc::new(move |window, cx| {
+                        let _ = owner.update(cx, |this, cx| {
+                            this.execute(CommandId::ToggleWordWrap, window, cx)
+                        });
+                    })
+                },
+            };
+            Some(render_build_status_bar(data, actions, cx))
+        } else {
+            (show_file_status || status_presence.progress > 0.).then(|| {
+                let mut bar = StatusBar::new().left(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(file_status.clone()),
                 );
-            }
-            div()
-                .id("file-status")
-                .test_support()
-                .flex_shrink_0()
-                .h(rems(1.25 * status_presence.progress))
-                .w_full()
-                .overflow_hidden()
-                .opacity(status_presence.progress)
-                .child(bar)
-                .into_any_element()
-        });
+                if show_file_status {
+                    bar = bar.right(
+                        Button::new("file-status-dismiss")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::X)
+                            .tooltip(tr!("shell.file.dismiss_status"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.file_status.clear();
+                                cx.notify();
+                            })),
+                    );
+                }
+                div()
+                    .id("file-status")
+                    .test_support()
+                    .flex_shrink_0()
+                    .h(rems(1.25 * status_presence.progress))
+                    .w_full()
+                    .overflow_hidden()
+                    .opacity(status_presence.progress)
+                    .child(bar)
+                    .into_any_element()
+            })
+        };
+
+        let build_breadcrumbs = (self.mode == WorkspaceMode::Build && !chrome_hidden)
+            .then(|| {
+                let project = self.project.read(cx);
+                let relative = project.active_relative_source()?;
+                let root = project.project_root();
+                let cursor_line = project
+                    .active_session(cx)
+                    .map(|session| session.read(cx).status_snapshot(cx).line.saturating_sub(1));
+                let symbol = cursor_line.and_then(|line| {
+                    enclosing_symbol(&self.breadcrumb_symbols, line).map(|s| s.name.clone())
+                });
+                let owner = cx.weak_entity();
+                let on_reveal_dir = {
+                    let owner = owner.clone();
+                    Rc::new(
+                        move |dir_path: PathBuf, window: &mut Window, cx: &mut App| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if !this.dock.read(cx).is_dock_open(DockPlacement::Left) {
+                                    this.toggle_panel(PanelKind::Sidebar, window, cx);
+                                }
+                                this.project.update(cx, |project, cx| {
+                                    project.reveal_in_file_browser(&dir_path, cx)
+                                });
+                            });
+                        },
+                    )
+                };
+                let on_open_symbols = Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = owner.update(cx, |this, cx| {
+                        this.execute(CommandId::GoToSymbol, window, cx)
+                    });
+                });
+                Some(
+                    render_breadcrumbs(root, &relative, symbol, on_reveal_dir, on_open_symbols, cx)
+                        .into_any_element(),
+                )
+            })
+            .flatten();
 
         let close_owner = self.project.downgrade();
         div()
@@ -5240,11 +5760,12 @@ impl Render for Shell {
                 self.mode == WorkspaceMode::Build && !chrome_hidden,
                 |shell| shell.child(self.build_tab_strip(window, cx)),
             )
+            .children(build_breadcrumbs)
             .child(div().flex_1().min_h_0().min_w_0().child(self.dock.clone()))
             .children(self.render_library(window, cx))
             .children(self.render_inspector(window, cx))
             .children(self.render_git_panel(window, cx))
-            .children(file_status)
+            .children(file_status_bar)
     }
 }
 
@@ -5940,13 +6461,13 @@ mod tests {
         .unwrap();
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            let strip = window.find("build-tabs").bounds();
+            let top_chrome = window.find("build-breadcrumbs").bounds();
             let git = window.find("git-inspector-surface").bounds();
             assert!(
-                (git.top() - strip.bottom() - window.rem_size()).abs() <= px(1.),
-                "git sheet ({:?}) must sit 1rem below build tab strip ({:?})",
+                (git.top() - top_chrome.bottom() - window.rem_size()).abs() <= px(1.),
+                "git sheet ({:?}) must sit 1rem below build breadcrumbs ({:?})",
                 git.top(),
-                strip.bottom(),
+                top_chrome.bottom(),
             );
             window.click_at("document-panel", point(px(40.), px(8.)), cx);
         })
@@ -7290,7 +7811,7 @@ mod tests {
             let document = window.find("document-panel").bounds();
             assert!(document.size.width >= px(280.));
             assert!(document.size.height >= px(150.));
-            for id in ["navigator-panel", "terminal-panel"] {
+            for id in ["navigator-panel", "build-bottom-panel"] {
                 let bounds = window.find(id).bounds();
                 assert!(bounds.left() >= px(0.) && bounds.right() <= px(800.));
                 assert!(bounds.top() >= px(0.) && bounds.bottom() <= px(600.));

@@ -453,3 +453,236 @@ shell:
       en: Preview
       zh-CN: 预览
       ja: プレビュー
+  ide:
+    tab_terminal:
+      en: Terminal
+      zh-CN: 终端
+      ja: ターミナル
+    tab_problems:
+      en: Problems
+      zh-CN: 问题
+      ja: 問題
+    tab_search:
+      en: Search
+      zh-CN: 搜索
+      ja: 検索
+    tab_references:
+      en: References
+      zh-CN: 引用
+      ja: 参照
+    close_panel:
+      en: Close bottom panel
+      zh-CN: 关闭底部面板
+      ja: 下部パネルを閉じる
+    filter_all:
+      en: All
+      zh-CN: 全部
+      ja: すべて
+    filter_errors:
+      en: Errors
+      zh-CN: 错误
+      ja: エラー
+    filter_warnings:
+      en: Warnings
+      zh-CN: 警告
+      ja: 警告
+    problems_empty_title:
+      en: No problems
+      zh-CN: 没有问题
+      ja: 問題はありません
+    problems_empty_body:
+      en: Diagnostics from open Build files appear here.
+      zh-CN: 已打开构建文件的诊断信息将显示在此处。
+      ja: 開いているビルドファイルの診断結果がここに表示されます。
+    search_placeholder:
+      en: Search across project files…
+      zh-CN: 在项目文件中搜索…
+      ja: プロジェクトファイル全体を検索…
+    search_case_sensitive:
+      en: Match case
+      zh-CN: 区分大小写
+      ja: 大文字と小文字を区別
+    search_whole_word:
+      en: Match whole word
+      zh-CN: 全字匹配
+      ja: 単語単位で一致
+    search_regex:
+      en: Use regular expression
+      zh-CN: 使用正则表达式
+      ja: 正規表現を使用
+    searching:
+      en: Searching…
+      zh-CN: 正在搜索…
+      ja: 検索中…
+    search_summary:
+      en: "%{matches} matches in %{files} files"
+      zh-CN: "%{files} 个文件中有 %{matches} 处匹配"
+      ja: "%{files} 件のファイルで %{matches} 件一致"
+    search_summary_truncated:
+      en: "%{matches}+ matches in %{files} files (truncated)"
+      zh-CN: "%{files} 个文件中有 %{matches}+ 处匹配（已截断）"
+      ja: "%{files} 件のファイルで %{matches}+ 件一致（省略あり）"
+    search_no_project:
+      en: Open a project to search its files.
+      zh-CN: 打开项目以搜索其文件。
+      ja: ファイルを検索するにはプロジェクトを開いてください。
+    search_empty_title:
+      en: Search in project
+      zh-CN: 在项目中搜索
+      ja: プロジェクト内を検索
+    search_empty_body:
+      en: Enter text or a regular expression to search across project files.
+      zh-CN: 输入文本或正则表达式以在项目文件中搜索。
+      ja: テキストまたは正規表現を入力してプロジェクト内を検索します。
+    search_no_results_title:
+      en: No matches found
+      zh-CN: 未找到匹配项
+      ja: 一致する結果はありません
+    search_no_results_body:
+      en: Try a different query or adjust the search options.
+      zh-CN: 请尝试其他查询或调整搜索选项。
+      ja: 別の検索語を試すか、検索オプションを調整してください。
+    references_loading:
+      en: Finding references…
+      zh-CN: 正在查找引用…
+      ja: 参照を検索中…
+    references_empty_title:
+      en: No references
+      zh-CN: 没有引用
+      ja: 参照はありません
+    references_empty_body:
+      en: Run Find references on a symbol in Build mode to list its usages here.
+      zh-CN: 在构建模式中对符号运行“查找引用”，其使用位置将显示在此处。
+      ja: ビルドモードでシンボルに対して「参照を検索」を実行すると、使用箇所がここに表示されます。
+    references_count:
+      en: "%{count} references"
+      zh-CN: "%{count} 处引用"
+      ja: "%{count} 件の参照"
+    references_unavailable:
+      en: Language server does not support finding references for this file.
+      zh-CN: 语言服务器不支持在此文件中查找引用。
+      ja: 言語サーバーはこのファイルの参照検索に対応していません。
+    lsp_ready:
+      en: Ready
+      zh-CN: 就绪
+      ja: 準備完了
+    lsp_starting:
+      en: Starting…
+      zh-CN: 正在启动…
+      ja: 起動中…
+    lsp_failed:
+      en: Failed
+      zh-CN: 失败
+      ja: 失敗
+    lsp_offline:
+      en: Offline
+      zh-CN: 离线
+      ja: オフライン
+    lsp_restart_hint:
+      en: Click to restart language server
+      zh-CN: 点击以重启语言服务器
+      ja: クリックして言語サーバーを再起動
+    cursor_position:
+      en: "Ln %{line}, Col %{column}"
+      zh-CN: "行 %{line}，列 %{column}"
+      ja: "行 %{line}、列 %{column}"
+    cursor_selected:
+      en: "Ln %{line}, Col %{column} · %{count} selected"
+      zh-CN: "行 %{line}，列 %{column} · 已选 %{count} 个字符"
+      ja: "行 %{line}、列 %{column} · %{count} 文字選択"
+    indent_spaces:
+      en: "Spaces: %{size}"
+      zh-CN: "空格：%{size}"
+      ja: "スペース: %{size}"
+    indent_tabs:
+      en: "Tabs: %{size}"
+      zh-CN: "制表符：%{size}"
+      ja: "タブ: %{size}"
+    indentation_tooltip:
+      en: Change indentation
+      zh-CN: 更改缩进
+      ja: インデントを変更
+    wrap_on:
+      en: Wrap
+      zh-CN: 自动换行
+      ja: 折り返し
+    wrap_off:
+      en: No wrap
+      zh-CN: 不换行
+      ja: 折り返しなし
+    quick_open_title:
+      en: Quick open
+      zh-CN: 快速打开
+      ja: クイックオープン
+    quick_open_placeholder:
+      en: Type a file name or path…
+      zh-CN: 输入文件名或路径…
+      ja: ファイル名またはパスを入力…
+    quick_open_loading:
+      en: Scanning project files…
+      zh-CN: 正在扫描项目文件…
+      ja: プロジェクトファイルをスキャン中…
+    quick_open_empty_title:
+      en: No matching files
+      zh-CN: 没有匹配的文件
+      ja: 一致するファイルはありません
+    quick_open_empty_body:
+      en: Try a different file name or path fragment.
+      zh-CN: 请尝试其他文件名或路径片段。
+      ja: 別のファイル名またはパスの一部を入力してください。
+    symbol_picker_title:
+      en: Go to symbol
+      zh-CN: 转到符号
+      ja: シンボルへ移動
+    symbol_picker_placeholder:
+      en: Filter document symbols…
+      zh-CN: 筛选文档符号…
+      ja: ドキュメントのシンボルを絞り込み…
+    symbol_picker_loading:
+      en: Loading symbols…
+      zh-CN: 正在加载符号…
+      ja: シンボルを読み込み中…
+    symbol_picker_empty_title:
+      en: No symbols found
+      zh-CN: 未找到符号
+      ja: シンボルが見つかりません
+    symbol_picker_empty_body:
+      en: Document symbols require an active language server for this file.
+      zh-CN: 文档符号需要为此文件启用语言服务器。
+      ja: ドキュメントのシンボルを表示するには、このファイルで言語サーバーが有効である必要があります。
+    rename_title:
+      en: Rename symbol
+      zh-CN: 重命名符号
+      ja: シンボルの名前を変更
+    rename_placeholder:
+      en: New symbol name…
+      zh-CN: 新符号名称…
+      ja: 新しいシンボル名…
+    rename_confirm:
+      en: Rename
+      zh-CN: 重命名
+      ja: 名前を変更
+    rename_cancel:
+      en: Cancel
+      zh-CN: 取消
+      ja: キャンセル
+    rename_unavailable:
+      en: Language server does not support renaming at the cursor.
+      zh-CN: 语言服务器不支持在光标处重命名。
+      ja: 言語サーバーはカーソル位置での名前変更に対応していません。
+    rename_failed:
+      en: "Rename failed: %{error}"
+      zh-CN: "重命名失败：%{error}"
+      ja: "名前の変更に失敗しました: %{error}"
+    rename_done:
+      en: "Renamed across %{count} file(s)."
+      zh-CN: "已在 %{count} 个文件中完成重命名。"
+      ja: "%{count} 件のファイルで名前を変更しました。"
+    rename_no_changes:
+      en: No changes were needed for rename.
+      zh-CN: 重命名未产生任何更改。
+      ja: 名前の変更による変更はありませんでした。
+    lsp_restarting:
+      en: Restarting language server…
+      zh-CN: 正在重启语言服务器…
+      ja: 言語サーバーを再起動しています…

@@ -44,6 +44,13 @@ pub(crate) enum CommandId {
     FindPreviousMatch,
     CloseFind,
     GoToLine,
+    QuickOpen,
+    SearchInProject,
+    GoToSymbol,
+    FindReferences,
+    RenameSymbol,
+    FormatDocument,
+    RestartLanguageServer,
     OpenContentFinder,
     SelectNextOccurrence,
     CursorsAtLineEnds,
@@ -82,6 +89,7 @@ pub(crate) enum CommandId {
     TogglePreview,
     ToggleSourceControl,
     ToggleTerminal,
+    ToggleProblems,
     StartPreview,
     StopPreview,
     OpenPreview,
@@ -135,6 +143,13 @@ pub(crate) const COMMANDS: &[CommandId] = &[
     CommandId::FindPreviousMatch,
     CommandId::CloseFind,
     CommandId::GoToLine,
+    CommandId::QuickOpen,
+    CommandId::SearchInProject,
+    CommandId::GoToSymbol,
+    CommandId::FindReferences,
+    CommandId::RenameSymbol,
+    CommandId::FormatDocument,
+    CommandId::RestartLanguageServer,
     CommandId::OpenContentFinder,
     CommandId::SelectNextOccurrence,
     CommandId::CursorsAtLineEnds,
@@ -173,6 +188,7 @@ pub(crate) const COMMANDS: &[CommandId] = &[
     CommandId::TogglePreview,
     CommandId::ToggleSourceControl,
     CommandId::ToggleTerminal,
+    CommandId::ToggleProblems,
     CommandId::StartPreview,
     CommandId::StopPreview,
     CommandId::OpenPreview,
@@ -378,9 +394,11 @@ impl CommandId {
     /// Whether this command can run in the given application state.
     pub fn is_available(self, state: CommandAvailability) -> bool {
         match self {
-            Self::NewEntry | Self::OpenContentFinder | Self::ReloadCollections => {
-                state.project_open && !state.busy
-            }
+            Self::NewEntry
+            | Self::OpenContentFinder
+            | Self::ReloadCollections
+            | Self::QuickOpen
+            | Self::SearchInProject => state.project_open && !state.busy,
             Self::StartPreview => {
                 state.project_open
                     && state.preview_attached
@@ -424,7 +442,14 @@ impl CommandId {
             | Self::MoveLineUp
             | Self::MoveLineDown
             | Self::DuplicateLine => state.editor_focused,
-            Self::ToggleWordWrap | Self::NextDiagnostic | Self::PreviousDiagnostic => {
+            Self::ToggleWordWrap
+            | Self::NextDiagnostic
+            | Self::PreviousDiagnostic
+            | Self::GoToSymbol
+            | Self::FindReferences
+            | Self::RenameSymbol
+            | Self::FormatDocument
+            | Self::RestartLanguageServer => {
                 state.active_entry && state.workspace_mode == WorkspaceMode::Build
             }
             Self::NextTab
@@ -491,6 +516,13 @@ impl CommandId {
             Self::FindPreviousMatch => tr!("commands.label.find_previous"),
             Self::CloseFind => tr!("commands.label.close_find"),
             Self::GoToLine => tr!("commands.label.go_to_line"),
+            Self::QuickOpen => tr!("commands.label.quick_open"),
+            Self::SearchInProject => tr!("commands.label.search_in_project"),
+            Self::GoToSymbol => tr!("commands.label.go_to_symbol"),
+            Self::FindReferences => tr!("commands.label.find_references"),
+            Self::RenameSymbol => tr!("commands.label.rename_symbol"),
+            Self::FormatDocument => tr!("commands.label.format_document"),
+            Self::RestartLanguageServer => tr!("commands.label.restart_language_server"),
             Self::OpenContentFinder => tr!("commands.label.content_finder"),
             Self::SelectNextOccurrence => tr!("commands.label.select_next_occurrence"),
             Self::CursorsAtLineEnds => tr!("commands.label.add_cursors_at_line_ends"),
@@ -533,6 +565,7 @@ impl CommandId {
             Self::TogglePreview => tr!("commands.label.toggle_preview"),
             Self::ToggleSourceControl => tr!("commands.label.toggle_source_control"),
             Self::ToggleTerminal => tr!("commands.label.toggle_terminal"),
+            Self::ToggleProblems => tr!("commands.label.toggle_problems"),
             Self::StartPreview => tr!("commands.label.start_preview_server"),
             Self::StopPreview => tr!("commands.label.stop_preview_server"),
             Self::OpenPreview => tr!("commands.label.open_preview_in_browser"),
@@ -674,6 +707,37 @@ impl CommandId {
                     "ctrl-alt-g"
                 }
             }
+            Self::QuickOpen => {
+                if mac {
+                    "cmd-e"
+                } else {
+                    "ctrl-e"
+                }
+            }
+            Self::SearchInProject => {
+                if mac {
+                    "cmd-shift-e"
+                } else {
+                    "ctrl-shift-e"
+                }
+            }
+            Self::GoToSymbol => {
+                if mac {
+                    "cmd-shift-r"
+                } else {
+                    "ctrl-shift-r"
+                }
+            }
+            Self::ToggleProblems => {
+                if mac {
+                    "cmd-shift-d"
+                } else {
+                    "ctrl-shift-d"
+                }
+            }
+            Self::FindReferences => "shift-f12",
+            Self::RenameSymbol => "f2",
+            Self::FormatDocument => "shift-alt-f",
             Self::OpenContentFinder => {
                 if mac {
                     "cmd-shift-k"
@@ -883,6 +947,7 @@ pub(crate) fn install_menus(
         let mut items = items_for(
             &[
                 CommandId::OpenFile,
+                CommandId::QuickOpen,
                 CommandId::OpenProjectSource,
                 CommandId::OpenProject,
                 CommandId::ReloadCollections,
@@ -975,6 +1040,7 @@ pub(crate) fn install_menus(
                 CommandId::TogglePreview,
                 CommandId::ToggleSourceControl,
                 CommandId::ToggleTerminal,
+                CommandId::ToggleProblems,
                 CommandId::ToggleWordWrap,
                 CommandId::FocusDocument,
                 CommandId::ResetLayout,
@@ -1020,6 +1086,8 @@ pub(crate) fn install_menus(
                 CommandId::MoveLineUp,
                 CommandId::MoveLineDown,
                 CommandId::DuplicateLine,
+                CommandId::FormatDocument,
+                CommandId::RenameSymbol,
             ],
             copyedit,
             availability,
@@ -1049,6 +1117,10 @@ pub(crate) fn install_menus(
                 CommandId::FindPreviousMatch,
                 CommandId::CloseFind,
                 CommandId::GoToLine,
+                CommandId::SearchInProject,
+                CommandId::GoToSymbol,
+                CommandId::FindReferences,
+                CommandId::RestartLanguageServer,
                 CommandId::OpenContentFinder,
                 CommandId::SelectNextOccurrence,
                 CommandId::CursorsAtLineEnds,
@@ -1152,6 +1224,7 @@ pub(crate) const ENTRY_CONTEXT_IDE_COMMANDS: &[CommandId] = &[
 pub(crate) fn command_group(command: CommandId) -> String {
     match command {
         CommandId::OpenFile
+        | CommandId::QuickOpen
         | CommandId::OpenProjectSource
         | CommandId::OpenProject
         | CommandId::OpenRecentProjects
@@ -1188,6 +1261,7 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::TogglePreview
         | CommandId::ToggleSourceControl
         | CommandId::ToggleTerminal
+        | CommandId::ToggleProblems
         | CommandId::ToggleWordWrap
         | CommandId::FocusDocument
         | CommandId::FocusSelectionToolbar
@@ -1204,6 +1278,8 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::MoveLineUp
         | CommandId::MoveLineDown
         | CommandId::DuplicateLine
+        | CommandId::FormatDocument
+        | CommandId::RenameSymbol
         | CommandId::Heading1
         | CommandId::Heading2
         | CommandId::Heading3
@@ -1215,6 +1291,10 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::FindPreviousMatch
         | CommandId::CloseFind
         | CommandId::GoToLine
+        | CommandId::SearchInProject
+        | CommandId::GoToSymbol
+        | CommandId::FindReferences
+        | CommandId::RestartLanguageServer
         | CommandId::OpenContentFinder
         | CommandId::SelectNextOccurrence
         | CommandId::CursorsAtLineEnds

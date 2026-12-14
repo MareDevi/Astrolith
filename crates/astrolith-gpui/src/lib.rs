@@ -27,6 +27,7 @@ mod file_browser;
 pub mod frontmatter;
 mod help;
 mod http;
+mod ide;
 mod layout;
 mod preferences;
 mod preview;
