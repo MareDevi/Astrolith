@@ -1982,6 +1982,7 @@ impl Shell {
         self.project.update(cx, |project, cx| {
             project.set_source_view(source_view, window, cx)
         });
+        self.sync_git_monitoring(cx);
         let layout = self.active_layout(self.mode);
         self.apply_layout(layout, window, cx);
         self.sync_center(window, cx);
@@ -2564,6 +2565,7 @@ impl Shell {
             project.set_source_view(mode == WorkspaceMode::Build, window, cx);
             project.set_writer_visible(mode == WorkspaceMode::Writing, window, cx);
         });
+        self.sync_git_monitoring(cx);
         if let Some(started) = mode_started {
             crate::editor::perf::span("mode_handler", mode.label(), started.elapsed());
         }
@@ -2646,9 +2648,14 @@ impl Shell {
             self.git_diff = None;
         }
         self.git_open = open;
-        self.project
-            .update(cx, |project, cx| project.set_git_monitoring(open, cx));
+        self.sync_git_monitoring(cx);
         cx.notify();
+    }
+
+    fn sync_git_monitoring(&self, cx: &mut Context<Self>) {
+        let active = self.mode == WorkspaceMode::Build || self.git_open;
+        self.project
+            .update(cx, |project, cx| project.set_git_monitoring(active, cx));
     }
 
     /// Close every floating sheet; sheets and dialogs never share the stage.

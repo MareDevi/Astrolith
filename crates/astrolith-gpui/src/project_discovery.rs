@@ -108,6 +108,34 @@ enum CrumbAction {
     Directory(Vec<String>),
 }
 
+#[derive(Default)]
+struct ExplorerDialogNotice {
+    message: Option<SharedString>,
+    busy: bool,
+}
+
+impl Render for ExplorerDialogNotice {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        match self.message.clone() {
+            Some(message) => {
+                ui::inline_notice("explorer-dialog-notice", ui::NoticeTone::Danger, message)
+                    .into_any_element()
+            }
+            None => div().into_any_element(),
+        }
+    }
+}
+
+fn normalize_rel_display(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(segment) => Some(segment.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Translate a project-root refusal for display.
 pub(crate) fn project_root_error_message(error: &paths::ProjectRootError) -> String {
     match error {
@@ -1119,6 +1147,27 @@ impl ProjectWorkspace {
             window,
             |this, _, event: &FileBrowserEvent, window, cx| match event {
                 FileBrowserEvent::Open(path) => this.open_browser_path(path.clone(), window, cx),
+                FileBrowserEvent::NewFile { parent_dir } => {
+                    this.open_new_file_dialog(parent_dir.clone(), window, cx)
+                }
+                FileBrowserEvent::NewFolder { parent_dir } => {
+                    this.open_new_folder_dialog(parent_dir.clone(), window, cx)
+                }
+                FileBrowserEvent::Rename { path, is_dir } => {
+                    this.open_explorer_rename_dialog(path.clone(), *is_dir, window, cx)
+                }
+                FileBrowserEvent::Trash { path, is_dir } => {
+                    this.request_explorer_trash(path.clone(), *is_dir, window, cx)
+                }
+                FileBrowserEvent::CopyRelativePath(path) => {
+                    this.copy_explorer_path(path.clone(), false, cx)
+                }
+                FileBrowserEvent::CopyAbsolutePath(path) => {
+                    this.copy_explorer_path(path.clone(), true, cx)
+                }
+                FileBrowserEvent::RevealInFileManager(path) => {
+                    this.reveal_explorer_path(path.clone(), cx)
+                }
             },
         );
         Self {
@@ -2502,6 +2551,619 @@ impl ProjectWorkspace {
             return;
         }
         cx.emit(ReadonlyFileRequested { path: canonical });
+    }
+
+    fn open_new_file_dialog(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let generation = self.generation;
+        let owner = cx.weak_entity();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr!("browser.dialog.new_file_placeholder"))
+        });
+        let notice = cx.new(|_| ExplorerDialogNotice::default());
+        let initial_focus = Rc::new(std::cell::Cell::new(true));
+        let parent_hint = (!parent_dir.as_os_str().is_empty())
+            .then(|| SharedString::from(normalize_rel_display(&parent_dir)));
+
+        let submit: DialogSubmit = {
+            let owner = owner.clone();
+            let input = input.clone();
+            let notice = notice.clone();
+            let parent_dir = parent_dir.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if notice.read(cx).busy {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    notice.update(cx, |n, cx| {
+                        n.message = Some(SharedString::from(tr!("browser.dialog.name_required")));
+                        cx.notify();
+                    });
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    return;
+                }
+                let rel = if parent_dir.as_os_str().is_empty() {
+                    PathBuf::from(trimmed)
+                } else {
+                    parent_dir.join(trimmed)
+                };
+                notice.update(cx, |n, cx| {
+                    n.busy = true;
+                    n.message = None;
+                    cx.notify();
+                });
+                let root = root.clone();
+                let rel_for_work = rel.clone();
+                let owner = owner.clone();
+                let input = input.clone();
+                let notice = notice.clone();
+                let work = runtime::blocking(cx, move || {
+                    operations::create_project_file(&root, &rel_for_work)
+                });
+                let _ = owner.update(cx, |project, cx| {
+                    project.retain_command_task(cx.spawn_in(window, async move |this, cx| {
+                        let result = work
+                            .await
+                            .and_then(|res| res.map_err(|err| err.to_string()));
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.generation != generation {
+                                return;
+                            }
+                            match result {
+                                Ok(created) => {
+                                    window.close_dialog(cx);
+                                    let rel_display = normalize_rel_display(&rel);
+                                    if let Some(parent) = rel.parent()
+                                        && !parent.as_os_str().is_empty()
+                                    {
+                                        this.file_browser
+                                            .update(cx, |b, cx| b.expand_folder(parent, cx));
+                                    }
+                                    this.file_browser.update(cx, |b, cx| b.refresh(cx));
+                                    if this.git_monitoring {
+                                        this.refresh_git(cx);
+                                    }
+                                    this.status =
+                                        tr!("browser.explorer.created_file", path = rel_display);
+                                    this.open_browser_path(created, window, cx);
+                                    cx.notify();
+                                }
+                                Err(error) => {
+                                    notice.update(cx, |n, cx| {
+                                        n.busy = false;
+                                        n.message = Some(SharedString::from(error));
+                                        cx.notify();
+                                    });
+                                    input.update(cx, |i, cx| i.focus(window, cx));
+                                }
+                            }
+                        });
+                    }));
+                });
+            })
+        };
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            let busy = notice.read(cx).busy;
+            let ok_submit = submit.clone();
+            let confirm_submit = submit.clone();
+            dialog
+                .title(tr!("browser.dialog.new_file_title"))
+                .on_ok(move |_, window, cx| {
+                    ok_submit(window, cx);
+                    false
+                })
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .when_some(parent_hint.clone(), |body, hint| {
+                            body.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(hint),
+                            )
+                        })
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(div().text_sm().child(tr!("browser.dialog.file_name")))
+                                .child(
+                                    Input::new(&input).aria_label(tr!("browser.dialog.file_name")),
+                                ),
+                        )
+                        .child(notice.clone()),
+                )
+                .footer(ui::dialog_footer([
+                    Button::new("explorer-new-file-cancel")
+                        .label(tr!("browser.dialog.cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    Button::new("explorer-new-file-confirm")
+                        .primary()
+                        .disabled(busy)
+                        .label(tr!("browser.dialog.create"))
+                        .on_click(move |_, window, cx| confirm_submit(window, cx))
+                        .into_any_element(),
+                ]))
+        });
+    }
+
+    fn open_new_folder_dialog(
+        &mut self,
+        parent_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let generation = self.generation;
+        let owner = cx.weak_entity();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr!("browser.dialog.new_folder_placeholder"))
+        });
+        let notice = cx.new(|_| ExplorerDialogNotice::default());
+        let initial_focus = Rc::new(std::cell::Cell::new(true));
+        let parent_hint = (!parent_dir.as_os_str().is_empty())
+            .then(|| SharedString::from(normalize_rel_display(&parent_dir)));
+
+        let submit: DialogSubmit = {
+            let owner = owner.clone();
+            let input = input.clone();
+            let notice = notice.clone();
+            let parent_dir = parent_dir.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if notice.read(cx).busy {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    notice.update(cx, |n, cx| {
+                        n.message = Some(SharedString::from(tr!(
+                            "browser.dialog.folder_name_required"
+                        )));
+                        cx.notify();
+                    });
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    return;
+                }
+                let rel = if parent_dir.as_os_str().is_empty() {
+                    PathBuf::from(trimmed)
+                } else {
+                    parent_dir.join(trimmed)
+                };
+                notice.update(cx, |n, cx| {
+                    n.busy = true;
+                    n.message = None;
+                    cx.notify();
+                });
+                let root = root.clone();
+                let rel_for_work = rel.clone();
+                let owner = owner.clone();
+                let input = input.clone();
+                let notice = notice.clone();
+                let work = runtime::blocking(cx, move || {
+                    operations::create_project_folder(&root, &rel_for_work)
+                });
+                let _ = owner.update(cx, |project, cx| {
+                    project.retain_command_task(cx.spawn_in(window, async move |this, cx| {
+                        let result = work
+                            .await
+                            .and_then(|res| res.map_err(|err| err.to_string()));
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.generation != generation {
+                                return;
+                            }
+                            match result {
+                                Ok(_) => {
+                                    window.close_dialog(cx);
+                                    let rel_display = normalize_rel_display(&rel);
+                                    this.file_browser.update(cx, |b, cx| {
+                                        b.expand_folder(&rel, cx);
+                                        b.refresh(cx);
+                                    });
+                                    if this.git_monitoring {
+                                        this.refresh_git(cx);
+                                    }
+                                    this.status =
+                                        tr!("browser.explorer.created_folder", path = rel_display);
+                                    cx.notify();
+                                }
+                                Err(error) => {
+                                    notice.update(cx, |n, cx| {
+                                        n.busy = false;
+                                        n.message = Some(SharedString::from(error));
+                                        cx.notify();
+                                    });
+                                    input.update(cx, |i, cx| i.focus(window, cx));
+                                }
+                            }
+                        });
+                    }));
+                });
+            })
+        };
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            let busy = notice.read(cx).busy;
+            let ok_submit = submit.clone();
+            let confirm_submit = submit.clone();
+            dialog
+                .title(tr!("browser.dialog.new_folder_title"))
+                .on_ok(move |_, window, cx| {
+                    ok_submit(window, cx);
+                    false
+                })
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .when_some(parent_hint.clone(), |body, hint| {
+                            body.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(hint),
+                            )
+                        })
+                        .child(
+                            div()
+                                .v_flex()
+                                .gap_1()
+                                .child(div().text_sm().child(tr!("browser.dialog.folder_name")))
+                                .child(
+                                    Input::new(&input)
+                                        .aria_label(tr!("browser.dialog.folder_name")),
+                                ),
+                        )
+                        .child(notice.clone()),
+                )
+                .footer(ui::dialog_footer([
+                    Button::new("explorer-new-folder-cancel")
+                        .label(tr!("browser.dialog.cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    Button::new("explorer-new-folder-confirm")
+                        .primary()
+                        .disabled(busy)
+                        .label(tr!("browser.dialog.create"))
+                        .on_click(move |_, window, cx| confirm_submit(window, cx))
+                        .into_any_element(),
+                ]))
+        });
+    }
+
+    fn open_explorer_rename_dialog(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let generation = self.generation;
+        let current_display = normalize_rel_display(&path);
+        let owner = cx.weak_entity();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current_display.clone()));
+        let notice = cx.new(|_| ExplorerDialogNotice::default());
+        let initial_focus = Rc::new(std::cell::Cell::new(true));
+
+        let submit: DialogSubmit = {
+            let owner = owner.clone();
+            let input = input.clone();
+            let notice = notice.clone();
+            let current_display = current_display.clone();
+            let path = path.clone();
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if notice.read(cx).busy {
+                    return;
+                }
+                let raw = input.read(cx).value().to_string();
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    notice.update(cx, |n, cx| {
+                        n.message = Some(SharedString::from(tr!("browser.dialog.path_required")));
+                        cx.notify();
+                    });
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                    return;
+                }
+                if trimmed == current_display {
+                    window.close_dialog(cx);
+                    return;
+                }
+                let target = PathBuf::from(trimmed);
+                notice.update(cx, |n, cx| {
+                    n.busy = true;
+                    n.message = None;
+                    cx.notify();
+                });
+                let root_for_work = root.clone();
+                let from_for_work = path.clone();
+                let to_for_work = target.clone();
+                let root_for_result = root.clone();
+                let from_rel = path.clone();
+                let owner = owner.clone();
+                let input = input.clone();
+                let notice = notice.clone();
+                let work = runtime::blocking(cx, move || {
+                    operations::rename_project_path(&root_for_work, &from_for_work, &to_for_work)
+                });
+                let _ = owner.update(cx, |project, cx| {
+                    project.retain_command_task(cx.spawn_in(window, async move |this, cx| {
+                        let result = work
+                            .await
+                            .and_then(|res| res.map_err(|err| err.to_string()));
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            if this.generation != generation {
+                                return;
+                            }
+                            match result {
+                                Ok(renamed_abs) => {
+                                    window.close_dialog(cx);
+                                    let old_abs = root_for_result.join(&from_rel);
+                                    if !is_dir {
+                                        if this.sessions.contains_key(&old_abs)
+                                            && let Some(source) =
+                                                relative_source(&root_for_result, &renamed_abs)
+                                        {
+                                            this.retarget_session(
+                                                &old_abs,
+                                                &renamed_abs,
+                                                source,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    } else {
+                                        let affected: Vec<PathBuf> = this
+                                            .sessions
+                                            .keys()
+                                            .filter(|p| p.starts_with(&old_abs))
+                                            .cloned()
+                                            .collect();
+                                        for from_session in affected {
+                                            if let Ok(suffix) = from_session.strip_prefix(&old_abs)
+                                            {
+                                                let to_session = renamed_abs.join(suffix);
+                                                if let Some(source) =
+                                                    relative_source(&root_for_result, &to_session)
+                                                {
+                                                    this.retarget_session(
+                                                        &from_session,
+                                                        &to_session,
+                                                        source,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let target_display = normalize_rel_display(&target);
+                                    this.file_browser.update(cx, |b, cx| b.refresh(cx));
+                                    if this.git_monitoring {
+                                        this.refresh_git(cx);
+                                    }
+                                    this.status =
+                                        tr!("browser.explorer.renamed_path", path = target_display);
+                                    cx.notify();
+                                }
+                                Err(error) => {
+                                    notice.update(cx, |n, cx| {
+                                        n.busy = false;
+                                        n.message = Some(SharedString::from(error));
+                                        cx.notify();
+                                    });
+                                    input.update(cx, |i, cx| i.focus(window, cx));
+                                }
+                            }
+                        });
+                    }));
+                });
+            })
+        };
+
+        let title = if is_dir {
+            tr!("browser.dialog.rename_folder_title")
+        } else {
+            tr!("browser.dialog.rename_file_title")
+        };
+
+        window.open_dialog(cx, move |dialog, window, cx| {
+            if initial_focus.replace(false) {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            let busy = notice.read(cx).busy;
+            let ok_submit = submit.clone();
+            let confirm_submit = submit.clone();
+            dialog
+                .title(title.clone())
+                .on_ok(move |_, window, cx| {
+                    ok_submit(window, cx);
+                    false
+                })
+                .child(
+                    div()
+                        .v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr!("browser.dialog.project_relative_path")),
+                        )
+                        .child(
+                            Input::new(&input)
+                                .aria_label(tr!("browser.dialog.project_relative_path")),
+                        )
+                        .child(notice.clone()),
+                )
+                .footer(ui::dialog_footer([
+                    Button::new("explorer-rename-cancel")
+                        .label(tr!("browser.dialog.cancel"))
+                        .on_click(|_, window, cx| window.close_dialog(cx))
+                        .into_any_element(),
+                    Button::new("explorer-rename-confirm")
+                        .primary()
+                        .disabled(busy)
+                        .label(tr!("browser.dialog.rename"))
+                        .on_click(move |_, window, cx| confirm_submit(window, cx))
+                        .into_any_element(),
+                ]))
+        });
+    }
+
+    fn request_explorer_trash(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| normalize_rel_display(&path));
+        let owner = cx.weak_entity();
+        let body = if is_dir {
+            tr!("browser.dialog.trash_folder_body")
+        } else {
+            tr!("browser.dialog.trash_body")
+        };
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let owner = owner.clone();
+            let path = path.clone();
+            alert
+                .confirm()
+                .title(tr!("browser.dialog.trash_title", title = name))
+                .description(body.clone())
+                .ok_text(tr!("browser.dialog.move_to_trash"))
+                .ok_variant(gpui_kit::component::button::ButtonVariant::Danger)
+                .cancel_text(tr!("browser.dialog.cancel"))
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let _ = owner.update(cx, |project, cx| {
+                        project.perform_explorer_trash(path.clone(), is_dir, window, cx)
+                    });
+                    true
+                })
+        });
+    }
+
+    fn perform_explorer_trash(
+        &mut self,
+        path: PathBuf,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let generation = self.generation;
+        let backend = self.trash_backend.clone();
+        let display = normalize_rel_display(&path);
+        self.status = tr!("browser.explorer.moving_to_trash");
+        cx.notify();
+        let work = runtime::blocking(cx, move || {
+            operations::trash_project_path(&root, &path, backend.as_ref())
+        });
+        self.retain_command_task(cx.spawn_in(window, async move |this, cx| {
+            let result = work
+                .await
+                .and_then(|res| res.map_err(|err| err.to_string()));
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(trashed_abs) => {
+                        let affected: Vec<PathBuf> = this
+                            .sessions
+                            .keys()
+                            .filter(|p| {
+                                *p == &trashed_abs || (is_dir && p.starts_with(&trashed_abs))
+                            })
+                            .cloned()
+                            .collect();
+                        for session_path in affected {
+                            this.remove_session(&session_path, cx);
+                        }
+                        this.file_browser.update(cx, |b, cx| b.refresh(cx));
+                        if this.git_monitoring {
+                            this.refresh_git(cx);
+                        }
+                        this.status = tr!("browser.explorer.moved_to_trash", path = display);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.status = tr!("browser.explorer.trash_failed", error = error);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    fn copy_explorer_path(&mut self, path: PathBuf, absolute: bool, cx: &mut Context<Self>) {
+        let text = if absolute {
+            path.to_string_lossy().into_owned()
+        } else {
+            normalize_rel_display(&path)
+        };
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+        self.status = tr!("browser.entry.copied_path", path = text);
+        cx.notify();
+    }
+
+    fn reveal_explorer_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(root) = self.project_root() else {
+            return;
+        };
+        let directory = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(&root).to_path_buf()
+        };
+        self.status = tr!(
+            "browser.entry.opening_directory",
+            directory = directory.display()
+        );
+        cx.notify();
+        let opened = runtime::spawn(cx, async move { open_directory(&directory).await });
+        cx.spawn(async move |this, cx| {
+            let result = opened.await.and_then(|result| result);
+            let _ = this.update(cx, |this, cx| {
+                this.status = match result {
+                    Ok(()) => tr!("browser.entry.opened_folder"),
+                    Err(error) => tr!("browser.entry.file_manager_failed", error = error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Open the project, a collection's file list or one entry in the IDE.

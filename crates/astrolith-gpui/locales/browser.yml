@@ -25,6 +25,78 @@ browser:
       en: Some project files are hidden by the scan limit.
       zh-CN: 部分项目文件因扫描上限而隐藏。
       ja: 一部のプロジェクトファイルはスキャン上限により非表示になっています。
+    new_file:
+      en: New file
+      zh-CN: 新建文件
+      ja: 新規ファイル
+    new_folder:
+      en: New folder
+      zh-CN: 新建文件夹
+      ja: 新規フォルダー
+    new_file_menu:
+      en: "New file…"
+      zh-CN: "新建文件…"
+      ja: "新規ファイル…"
+    new_folder_menu:
+      en: "New folder…"
+      zh-CN: "新建文件夹…"
+      ja: "新規フォルダー…"
+    rename_menu:
+      en: "Rename…"
+      zh-CN: "重命名…"
+      ja: "名前を変更…"
+    trash_menu:
+      en: "Move to Trash…"
+      zh-CN: "移到废纸篓…"
+      ja: "ゴミ箱に移動…"
+    reveal_in_file_manager:
+      en: Reveal in file manager
+      zh-CN: 在文件管理器中显示
+      ja: ファイルマネージャーで表示
+    reveal_active:
+      en: Reveal active file
+      zh-CN: 定位当前文件
+      ja: アクティブなファイルを表示
+    collapse_all:
+      en: Collapse all folders
+      zh-CN: 全部折叠
+      ja: すべてのフォルダーを折りたたむ
+    filter_placeholder:
+      en: Filter files
+      zh-CN: 筛选文件
+      ja: ファイルを絞り込む
+    filtered_empty_title:
+      en: No matching files
+      zh-CN: 没有匹配的文件
+      ja: 一致するファイルがありません
+    filtered_empty_body:
+      en: Try a different file name or path.
+      zh-CN: 请尝试其他文件名或路径。
+      ja: 別のファイル名またはパスをお試しください。
+    created_file:
+      en: "Created %{path}."
+      zh-CN: "已创建 %{path}。"
+      ja: "%{path} を作成しました。"
+    created_folder:
+      en: "Created folder %{path}."
+      zh-CN: "已创建文件夹 %{path}。"
+      ja: "フォルダー %{path} を作成しました。"
+    renamed_path:
+      en: "Renamed to %{path}."
+      zh-CN: "已重命名为 %{path}。"
+      ja: "%{path} に名前を変更しました。"
+    moving_to_trash:
+      en: Moving to Trash…
+      zh-CN: 正在移到废纸篓…
+      ja: ゴミ箱に移動しています…
+    moved_to_trash:
+      en: "Moved %{path} to Trash."
+      zh-CN: "已将 %{path} 移到废纸篓。"
+      ja: "%{path} をゴミ箱に移動しました。"
+    trash_failed:
+      en: "Could not move to Trash: %{error}"
+      zh-CN: "无法移到废纸篓：%{error}"
+      ja: "ゴミ箱に移動できませんでした：%{error}"
   recent:
     open:
       en: "Open %{name}"
@@ -755,6 +827,46 @@ browser:
       en: Move to Trash
       zh-CN: 移到废纸篓
       ja: ゴミ箱に移動
+    trash_folder_body:
+      en: The folder and its contents move to the desktop Trash; nothing is permanently deleted here.
+      zh-CN: 该文件夹及其内容将移到桌面废纸篓；在此处绝不会被永久删除。
+      ja: フォルダーとその内容はデスクトップのゴミ箱に移動します。ここで完全に削除されることはありません。
+    new_file_title:
+      en: New file
+      zh-CN: 新建文件
+      ja: 新規ファイル
+    new_file_placeholder:
+      en: "e.g. src/components/Card.astro"
+      zh-CN: "例如 src/components/Card.astro"
+      ja: "例: src/components/Card.astro"
+    new_folder_title:
+      en: New folder
+      zh-CN: 新建文件夹
+      ja: 新規フォルダー
+    folder_name:
+      en: Folder name
+      zh-CN: 文件夹名称
+      ja: フォルダー名
+    folder_name_required:
+      en: Enter a folder name.
+      zh-CN: 请输入文件夹名称。
+      ja: フォルダー名を入力してください。
+    new_folder_placeholder:
+      en: "e.g. src/components"
+      zh-CN: "例如 src/components"
+      ja: "例: src/components"
+    rename_file_title:
+      en: Rename file
+      zh-CN: 重命名文件
+      ja: ファイルの名前を変更
+    rename_folder_title:
+      en: Rename folder
+      zh-CN: 重命名文件夹
+      ja: フォルダーの名前を変更
+    path_required:
+      en: Enter a path.
+      zh-CN: 请输入路径。
+      ja: パスを入力してください。
   recovery:
     restoring:
       en: "Restoring %{count} unsaved document(s) from recovery…"
