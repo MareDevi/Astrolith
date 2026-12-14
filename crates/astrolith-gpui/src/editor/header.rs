@@ -98,12 +98,21 @@ impl EventEmitter<WorkspaceCommandRequested> for DocumentHeader {}
 
 impl Render for DocumentHeader {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.project.read(cx).open_tabs();
+        let (tabs, active_tab) = {
+            let project = self.project.read(cx);
+            let tabs = project.content_tabs();
+            let active_path = project.active_path();
+            let active_tab = active_path
+                .as_ref()
+                .and_then(|path| tabs.iter().find(|tab| &tab.path == path))
+                .cloned();
+            (tabs, active_tab)
+        };
         let compact = f32::from(window.viewport_size().width) < 1100.;
         let enter_duration = cx.theme().motion_tokens().duration_fast;
 
-        let row = if tabs.is_empty() {
-            rail()
+        let row = match active_tab {
+            None => rail()
                 .gap_2()
                 .child(self.library_control(cx))
                 .child(
@@ -112,9 +121,10 @@ impl Render for DocumentHeader {
                         .text_color(cx.theme().muted_foreground)
                         .child(tr!("editor.header.no_document")),
                 )
-                .into_any_element()
-        } else {
-            self.active_row(&tabs, compact, cx).into_any_element()
+                .into_any_element(),
+            Some(active_tab) => self
+                .active_row(&active_tab, &tabs, compact, cx)
+                .into_any_element(),
         };
 
         div()
@@ -140,21 +150,15 @@ impl DocumentHeader {
     /// The rail for an open document.
     fn active_row(
         &self,
+        active_tab: &crate::project_discovery::OpenTab,
         tabs: &[crate::project_discovery::OpenTab],
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.project.read(cx).active_tab_index();
-        let active_tab = tabs.get(active).cloned();
-        let title = active_tab
-            .as_ref()
-            .map(|tab| tab.label.clone())
-            .unwrap_or_else(|| tr!("editor.header.document_fallback").into());
-        let collection = active_tab.as_ref().and_then(|tab| tab.collection.clone());
-        let dirty = active_tab.as_ref().is_some_and(|tab| tab.dirty);
-        let externally_changed = active_tab
-            .as_ref()
-            .is_some_and(|tab| tab.externally_changed);
+        let title = active_tab.label.clone();
+        let collection = active_tab.collection.clone();
+        let dirty = active_tab.dirty;
+        let externally_changed = active_tab.externally_changed;
 
         let status = self.project.read(cx).active_save_status();
         let save_disabled = save_disabled(status.as_ref());

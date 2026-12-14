@@ -65,7 +65,8 @@ impl ProjectWorkspace {
             return Ok(());
         }
         if self.loads.contains_key(&canonical) {
-            self.active = Some(canonical);
+            self.active = Some(canonical.clone());
+            self.build_active = Some(canonical);
             self.document
                 .update(cx, |document, cx| document.clear_editor(cx));
             return Ok(());
@@ -116,7 +117,8 @@ impl ProjectWorkspace {
                 });
             }),
         );
-        self.active = Some(canonical);
+        self.active = Some(canonical.clone());
+        self.build_active = Some(canonical);
         self.status = tr!("browser.load.loading_document");
         cx.notify();
         Ok(())
@@ -161,7 +163,9 @@ impl ProjectWorkspace {
             return;
         }
         if self.loads.contains_key(&path) {
-            self.active = Some(path);
+            self.active = Some(path.clone());
+            self.content_active = Some(path.clone());
+            self.build_active = Some(path);
             self.document
                 .update(cx, |document, cx| document.clear_editor(cx));
             return;
@@ -188,6 +192,8 @@ impl ProjectWorkspace {
             return;
         }
         self.active = Some(path.clone());
+        self.content_active = Some(path.clone());
+        self.build_active = Some(path.clone());
         self.session_collections
             .insert(path.clone(), collection.clone());
         self.document
@@ -289,6 +295,12 @@ impl ProjectWorkspace {
                 tracing::warn!(path = %key.display(), %error, "could not load a collection entry");
                 if self.active.as_ref() == Some(&key) {
                     self.active = None;
+                }
+                if self.content_active.as_ref() == Some(&key) {
+                    self.content_active = None;
+                }
+                if self.build_active.as_ref() == Some(&key) {
+                    self.build_active = None;
                 }
                 self.status = tr!("browser.load.entry_open_failed", error = error);
             }

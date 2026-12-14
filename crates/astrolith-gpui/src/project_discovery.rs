@@ -856,6 +856,10 @@ pub(crate) struct ProjectWorkspace {
     /// shell from the R1 generation service).
     schemas: BTreeMap<String, Arc<CollectionSchema>>,
     active: Option<PathBuf>,
+    /// Most recently active content collection entry (restored in Writing and Preview).
+    content_active: Option<PathBuf>,
+    /// Most recently active Build document (restored when returning to Build).
+    build_active: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
     session_subscriptions: HashMap<PathBuf, Vec<Subscription>>,
     recovery: Option<RecoveryStore>,
@@ -1207,6 +1211,8 @@ impl ProjectWorkspace {
             session_collections: BTreeMap::new(),
             schemas: BTreeMap::new(),
             active: None,
+            content_active: None,
+            build_active: None,
             _subscriptions: vec![subscription, query_observer, file_browser_subscription],
             session_subscriptions: HashMap::new(),
             recovery: settings::recovery_dir().ok().map(RecoveryStore::new),
@@ -1387,6 +1393,37 @@ impl ProjectWorkspace {
 
     pub(crate) fn open_tabs(&self) -> Arc<Vec<OpenTab>> {
         self.tabs.clone()
+    }
+
+    /// Retained tabs belonging to discovered content collections, shown in
+    /// Writing and Preview modes.
+    pub(crate) fn content_tabs(&self) -> Vec<OpenTab> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.collection.is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// Whether `path` belongs to a discovered content collection entry.
+    pub(crate) fn is_content_entry(&self, path: &Path) -> bool {
+        self.collection_of(path).is_some()
+    }
+
+    fn preferred_content_active(&self) -> Option<PathBuf> {
+        self.content_active
+            .clone()
+            .filter(|path| {
+                self.is_content_entry(path)
+                    && (self.sessions.contains_key(path) || self.loads.contains_key(path))
+            })
+            .or_else(|| {
+                self.tab_order
+                    .iter()
+                    .rev()
+                    .find(|path| self.is_content_entry(path) && self.sessions.contains_key(*path))
+                    .cloned()
+            })
     }
 
     #[cfg(test)]
@@ -3388,6 +3425,8 @@ impl ProjectWorkspace {
         self.pending_recovery.clear();
         self.manifest = None;
         self.active = None;
+        self.content_active = None;
+        self.build_active = None;
         self.file_browser
             .update(cx, |browser, cx| browser.sync_root(None, false, cx));
         self.publish_entries(Vec::new(), cx);
@@ -3561,6 +3600,10 @@ impl ProjectWorkspace {
         // Only the visible Build document keeps a document open on the
         // project's server; the process itself outlives the switch.
         self.active = Some(path.to_owned());
+        self.build_active = Some(path.to_owned());
+        if self.is_content_entry(path) {
+            self.content_active = Some(path.to_owned());
+        }
         self.focus_collection_for(path, cx);
         let source_view = self.source_view;
         session.update(cx, |session, cx| {
@@ -3612,17 +3655,26 @@ impl ProjectWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let count = self.tab_order.len();
+        let order: Vec<PathBuf> = if self.source_view {
+            self.tab_order.clone()
+        } else {
+            self.tab_order
+                .iter()
+                .filter(|path| self.is_content_entry(path))
+                .cloned()
+                .collect()
+        };
+        let count = order.len();
         if count <= 1 {
             return;
         }
         let current = self
             .active
             .as_ref()
-            .and_then(|active| self.tab_order.iter().position(|path| path == active))
+            .and_then(|active| order.iter().position(|path| path == active))
             .unwrap_or(0);
         let next = (current as isize + delta).rem_euclid(count as isize) as usize;
-        if let Some(target) = self.tab_order.get(next).cloned() {
+        if let Some(target) = order.get(next).cloned() {
             self.activate_session(&target, window, cx);
         }
     }
@@ -3799,24 +3851,43 @@ impl ProjectWorkspace {
             // The server keeps running; only this document leaves it.
             self.detach_lsp_document(path, session, cx);
         }
-        let removed_index = self.tab_order.iter().position(|retained| retained == path);
+        let removed_index = if self.source_view {
+            self.tab_order.iter().position(|retained| retained == path)
+        } else {
+            self.tab_order
+                .iter()
+                .filter(|retained| self.is_content_entry(retained))
+                .position(|retained| retained == path)
+        };
         self.save_coordinator.forget(path);
         self.save_tasks.remove(path);
         self.sessions.remove(path);
         self.session_subscriptions.remove(path);
         self.session_collections.remove(path);
         self.tab_order.retain(|retained| retained != path);
+        if self.content_active.as_deref() == Some(path) {
+            self.content_active = None;
+        }
+        if self.build_active.as_deref() == Some(path) {
+            self.build_active = None;
+        }
         if self.active.as_deref() == Some(path) {
+            let candidates: Vec<PathBuf> = if self.source_view {
+                self.tab_order.clone()
+            } else {
+                self.tab_order
+                    .iter()
+                    .filter(|retained| self.is_content_entry(retained))
+                    .cloned()
+                    .collect()
+            };
             let neighbor = activate_neighbor
                 .then(|| {
                     removed_index
                         .and_then(|index| {
-                            self.tab_order
-                                .get(index)
-                                .or_else(|| self.tab_order.last())
-                                .cloned()
+                            candidates.get(index).or_else(|| candidates.last()).cloned()
                         })
-                        .or_else(|| self.tab_order.last().cloned())
+                        .or_else(|| candidates.last().cloned())
                 })
                 .flatten();
             if let Some(neighbor) = neighbor {
@@ -3825,6 +3896,10 @@ impl ProjectWorkspace {
                     self.activate_session(&neighbor, window, cx);
                 } else if let Some(session) = self.sessions.get(&neighbor).cloned() {
                     self.active = Some(neighbor.clone());
+                    self.build_active = Some(neighbor.clone());
+                    if self.is_content_entry(&neighbor) {
+                        self.content_active = Some(neighbor.clone());
+                    }
                     self.focus_collection_for(&neighbor, cx);
                     self.install(&neighbor, session.clone(), cx);
                     self.sync_lsp(cx);
@@ -4461,25 +4536,56 @@ impl ProjectWorkspace {
             self.file_browser
                 .update(cx, |browser, cx| browser.set_git_status(None, cx));
         }
+        let outgoing = self.active.clone();
+        let target = if source {
+            self.build_active
+                .clone()
+                .filter(|path| self.sessions.contains_key(path) || self.loads.contains_key(path))
+                .or_else(|| outgoing.clone())
+        } else {
+            if let Some(active) = outgoing.clone() {
+                self.build_active = Some(active);
+            }
+            outgoing
+                .clone()
+                .filter(|path| self.is_content_entry(path))
+                .or_else(|| self.preferred_content_active())
+        };
+        if let Some(prev) = outgoing.as_ref()
+            && target.as_ref() != Some(prev)
+            && self.save_coordinator.is_dirty(prev)
+        {
+            self.save_path(prev.clone(), SaveKind::Automatic, window, cx);
+        }
+        self.active = target.clone();
+        if !source
+            && let Some(path) = target.as_ref()
+            && self.is_content_entry(path)
+        {
+            self.content_active = Some(path.clone());
+        }
         let root = self.project_root();
-        let active = self.active.clone();
         self.file_browser.update(cx, |browser, cx| {
             browser.sync_root(root, source, cx);
-            browser.set_active(active, cx);
+            browser.set_active(target.clone(), cx);
         });
-        let Some(path) = self.active.clone() else {
-            self.sync_lsp(cx);
-            return;
-        };
-        let Some(session) = self.sessions.get(&path).cloned() else {
-            self.sync_lsp(cx);
-            return;
-        };
-        session.update(cx, |session, cx| {
-            session.set_source_view(source, window, cx)
-        });
-        self.install(&path, session, cx);
+        if let Some(path) = target
+            && let Some(session) = self.sessions.get(&path).cloned()
+        {
+            session.update(cx, |session, cx| {
+                session.set_source_view(source, window, cx)
+            });
+            if !source {
+                self.focus_collection_for(&path, cx);
+            }
+            self.install(&path, session, cx);
+        } else {
+            self.document
+                .update(cx, |document, cx| document.clear_editor(cx));
+        }
+        self.refresh_entry_selection(cx);
         self.sync_lsp(cx);
+        cx.notify();
     }
 
     /// Stop caret animation in every retained session while another mode is
@@ -4733,6 +4839,20 @@ impl ProjectWorkspace {
             self.active = None;
             self.document
                 .update(cx, |document, cx| document.clear_editor(cx));
+        }
+        if self
+            .content_active
+            .as_ref()
+            .is_some_and(|path| !self.sessions.contains_key(path) && !self.loads.contains_key(path))
+        {
+            self.content_active = None;
+        }
+        if self
+            .build_active
+            .as_ref()
+            .is_some_and(|path| !self.sessions.contains_key(path) && !self.loads.contains_key(path))
+        {
+            self.build_active = None;
         }
         self.sync_tabs(cx);
         self.refresh_entry_selection(cx);
@@ -10036,6 +10156,10 @@ export const collections = {blog, dataAuthors};
         }
         let (handle, view) = mount(cx);
         open_project_and_wait(cx, handle, &view, dir.path()).await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.set_source_view(true, window, cx));
+        })
+        .unwrap();
 
         let path_a = std::fs::canonicalize(&file_a).unwrap();
         let path_b = std::fs::canonicalize(&file_b).unwrap();

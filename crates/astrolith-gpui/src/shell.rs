@@ -2257,15 +2257,19 @@ impl Shell {
         }
     }
 
-    /// Record the active document as the open project's last entry.
+    /// Record the active content entry as the open project's last entry.
     fn track_active_entry(&mut self, cx: &mut Context<Self>) {
         let Some(scope) = self.project_scope.as_ref() else {
             return;
         };
-        if self.project.read(cx).project_root().as_ref() != Some(&scope.root) {
+        let project = self.project.read(cx);
+        if project.project_root().as_ref() != Some(&scope.root) {
             return;
         }
-        let Some(relative) = self.project.read(cx).active_relative_source() else {
+        if project.active_entry_id().is_none() {
+            return;
+        }
+        let Some(relative) = project.active_relative_source() else {
             return;
         };
         let scope = self.project_scope.as_mut().expect("scope checked above");
@@ -2698,12 +2702,12 @@ impl Shell {
             // even when the active document identity did not change.
             self.rendered_sync_key = None;
         }
-        self.sync_document_empty_copy(cx);
         let mode_started = crate::editor::perf::start();
         self.project.update(cx, |project, cx| {
             project.set_source_view(mode == WorkspaceMode::Build, window, cx);
             project.set_writer_visible(mode == WorkspaceMode::Writing, window, cx);
         });
+        self.sync_document_empty_copy(cx);
         self.sync_git_monitoring(cx);
         if let Some(started) = mode_started {
             crate::editor::perf::span("mode_handler", mode.label(), started.elapsed());
@@ -5012,15 +5016,28 @@ impl Shell {
                 this.opening = false;
                 match result {
                     Some(Ok(source)) => {
-                        if this
+                        let is_editable = this
                             .project
                             .read(cx)
-                            .is_editable_project_source(&source.path)
-                        {
-                            if let Err(error) = this.project.update(cx, |project, cx| {
-                                project.open_project_source(source.path, window, cx)
-                            }) {
-                                this.file_status = error;
+                            .is_editable_project_source(&source.path);
+                        if is_editable {
+                            let canonical = source
+                                .path
+                                .canonicalize()
+                                .unwrap_or_else(|_| source.path.clone());
+                            if this.project.read(cx).is_content_entry(&canonical) {
+                                this.project.update(cx, |project, cx| {
+                                    project.open_browser_path(canonical, window, cx)
+                                });
+                            } else {
+                                if this.mode != WorkspaceMode::Build {
+                                    this.set_mode(WorkspaceMode::Build, window, cx);
+                                }
+                                if let Err(error) = this.project.update(cx, |project, cx| {
+                                    project.open_project_source(source.path, window, cx)
+                                }) {
+                                    this.file_status = error;
+                                }
                             }
                         } else {
                             this.show_document(source, window, cx);
@@ -5105,6 +5122,9 @@ impl Shell {
                         .on_click(move |_, window, cx| {
                             window.close_dialog(cx);
                             let _ = owner.update(cx, |this, cx| {
+                                if this.mode != WorkspaceMode::Build {
+                                    this.set_mode(WorkspaceMode::Build, window, cx);
+                                }
                                 if let Err(error) = this.project.update(cx, |project, cx| {
                                     project.open_project_source(path.clone(), window, cx)
                                 }) {
@@ -7293,6 +7313,202 @@ mod tests {
                     session.read(cx).editor.read(cx).value(),
                     "# Body\n",
                     "Writing hides the frontmatter again"
+                );
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    async fn writing_and_preview_modes_only_show_content_entries_after_build_opens_code(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let workspace = tempfile::tempdir().unwrap();
+        let global_path = workspace.path().join("preferences/global.json");
+        let (store, settings, _) = PreferencesStore::load(global_path);
+        let project = project_fixture("content-only-modes");
+        let entry_source = "---\ntitle: Article\n---\n\n# Article Body\n";
+        let entry_path = project.path().join("src/content/first.md");
+        std::fs::write(&entry_path, entry_source).unwrap();
+        let code_dir = project.path().join("src/components");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        let code_path = code_dir.join("Card.tsx");
+        let code_source = "export const Card = () => <div />;\n";
+        std::fs::write(&code_path, code_source).unwrap();
+
+        let (handle, view) = mount(cx, settings);
+        view.update(cx, |shell, _| shell.store = Some(Arc::new(store)));
+        open_project(cx, handle, &view, project.path().to_path_buf());
+        let canonical_root = std::fs::canonicalize(project.path()).unwrap();
+        let canonical_entry = std::fs::canonicalize(&entry_path).unwrap();
+        let canonical_code = std::fs::canonicalize(&code_path).unwrap();
+        cx.condition(&view, |shell, _| {
+            shell
+                .project_scope
+                .as_ref()
+                .is_some_and(|scope| scope.root == canonical_root)
+        })
+        .await;
+        let project_entity = view.read_with(cx, |shell, _| shell.project.clone());
+
+        // Case 1: Opening a code file in Build when no content entry is open
+        // leaves Writing and Preview empty instead of showing the code file.
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Build, window, cx);
+                view.project.update(cx, |project, cx| {
+                    project.open_browser_path(canonical_code.clone(), window, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.condition(&project_entity, |project, cx| {
+            project.active_path().as_ref() == Some(&canonical_code)
+                && project.active_session(cx).is_some()
+        })
+        .await;
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Writing, window, cx)
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(shell.project.read(cx).active_path(), None);
+                assert!(shell.project.read(cx).content_tabs().is_empty());
+                assert!(shell.document.read(cx).editor.is_none());
+            });
+
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Preview, window, cx)
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(shell.project.read(cx).active_path(), None);
+                assert_eq!(
+                    shell
+                        .rendered_sync_key
+                        .as_ref()
+                        .and_then(|key| key.path.as_ref()),
+                    None
+                );
+            });
+
+            // Returning to Build restores the code file.
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Build, window, cx)
+            });
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(
+                    shell.project.read(cx).active_path().as_ref(),
+                    Some(&canonical_code)
+                );
+            });
+        })
+        .unwrap();
+
+        // Case 2: With a content entry open in Writing, opening code in Build
+        // must not leak that code file into Writing or Preview.
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Writing, window, cx);
+                view.project.update(cx, |project, cx| {
+                    project.open_first_entry_for_tests(window, cx);
+                });
+            });
+        })
+        .unwrap();
+        cx.condition(&project_entity, |project, cx| {
+            project.active_path().as_ref() == Some(&canonical_entry)
+                && project.active_session(cx).is_some()
+        })
+        .await;
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Build, window, cx);
+                view.project.update(cx, |project, cx| {
+                    project.open_browser_path(canonical_code.clone(), window, cx);
+                });
+            });
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(
+                    shell.project.read(cx).active_path().as_ref(),
+                    Some(&canonical_code)
+                );
+            });
+
+            // Switching from Build to Preview restores the content article.
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Preview, window, cx)
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(
+                    shell.project.read(cx).active_path().as_ref(),
+                    Some(&canonical_entry)
+                );
+                assert_eq!(
+                    shell
+                        .rendered_sync_key
+                        .as_ref()
+                        .and_then(|key| key.path.as_ref()),
+                    Some(&canonical_entry)
+                );
+            });
+
+            // Switching to Writing keeps the content article and hides code tabs from content_tabs.
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Writing, window, cx)
+            });
+            window.render_frame(cx);
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(
+                    shell.project.read(cx).active_path().as_ref(),
+                    Some(&canonical_entry)
+                );
+                let content_tabs = shell.project.read(cx).content_tabs();
+                assert_eq!(content_tabs.len(), 1);
+                assert_eq!(content_tabs[0].path, canonical_entry);
+                assert_eq!(
+                    shell
+                        .document
+                        .read(cx)
+                        .editor
+                        .as_ref()
+                        .expect("content editor installed")
+                        .read(cx)
+                        .value(),
+                    "# Article Body\n"
+                );
+                assert_eq!(
+                    shell
+                        .project_scope
+                        .as_ref()
+                        .and_then(|scope| scope.preferences.last_entry.as_deref()),
+                    Some("src/content/first.md")
+                );
+            });
+
+            // Closing the content entry in Writing does not activate the Build code file.
+            view.update(cx, |view, cx| {
+                view.project
+                    .update(cx, |project, cx| project.close_active(window, cx));
+            });
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(shell.project.read(cx).active_path(), None);
+                assert!(shell.document.read(cx).editor.is_none());
+            });
+
+            // Returning to Build still restores the retained code file.
+            view.update(cx, |view, cx| {
+                view.set_mode(WorkspaceMode::Build, window, cx)
+            });
+            view.read_with(cx, |shell, cx| {
+                assert_eq!(
+                    shell.project.read(cx).active_path().as_ref(),
+                    Some(&canonical_code)
                 );
             });
         })

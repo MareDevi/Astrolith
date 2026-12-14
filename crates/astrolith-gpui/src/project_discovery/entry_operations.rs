@@ -735,6 +735,12 @@ impl ProjectWorkspace {
         if self.active.as_deref() == Some(from) {
             self.active = Some(to.to_path_buf());
         }
+        if self.content_active.as_deref() == Some(from) {
+            self.content_active = Some(to.to_path_buf());
+        }
+        if self.build_active.as_deref() == Some(from) {
+            self.build_active = Some(to.to_path_buf());
+        }
         self.sync_tabs(cx);
         self.refresh_entry_selection(cx);
         let dirty = session.read(cx).buffer.is_dirty();
