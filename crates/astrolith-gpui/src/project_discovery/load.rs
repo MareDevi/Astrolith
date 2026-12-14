@@ -2,6 +2,9 @@
 use super::*;
 
 fn validate_loaded_source(source: String) -> Result<String, String> {
+    if source.as_bytes().contains(&0) {
+        return Err(tr!("browser.load.not_editable_source", path = ""));
+    }
     astrolith_document::validate_document(&source).map_err(|error| match error {
         astrolith_document::DocumentError::TooManyLines { .. } => {
             tr!("browser.load.line_limit")
@@ -12,10 +15,10 @@ fn validate_loaded_source(source: String) -> Result<String, String> {
 }
 
 impl ProjectWorkspace {
-    /// Whether `path` is a project-owned text source this workspace may edit.
+    /// Whether `path` is a project-owned UTF-8 text file this workspace may edit.
     ///
-    /// Build mode edits the Astro stack in place: templates, scripts, styles,
-    /// data files and configuration. Assets and files outside the project stay
+    /// Build mode edits any non-binary UTF-8 project file in place. Binary assets,
+    /// oversized files, `node_modules`/`.git`, and files outside the project stay
     /// readonly.
     pub(crate) fn is_editable_project_source(&self, path: &std::path::Path) -> bool {
         let Some(root) = self.project_root() else {
@@ -25,10 +28,7 @@ impl ProjectWorkspace {
             && !path
                 .components()
                 .any(|part| part.as_os_str() == "node_modules" || part.as_os_str() == ".git")
-            && path
-                .extension()
-                .and_then(std::ffi::OsStr::to_str)
-                .is_some_and(is_editable_extension)
+            && is_editable_text_file(path)
     }
 
     /// Open one project `.astro` source as a retained, editable document.

@@ -32,6 +32,11 @@ pub(crate) enum CommandId {
     ResolveConflictOverwrite,
     ResolveConflictSaveCopy,
     CloseDocument,
+    NextTab,
+    PreviousTab,
+    CloseOtherTabs,
+    CloseTabsToRight,
+    CloseAllTabs,
     RecoverUnsaved,
     FindInDocument,
     ReplaceInDocument,
@@ -42,6 +47,12 @@ pub(crate) enum CommandId {
     OpenContentFinder,
     SelectNextOccurrence,
     CursorsAtLineEnds,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLine,
+    ToggleWordWrap,
+    NextDiagnostic,
+    PreviousDiagnostic,
     Bold,
     Italic,
     InsertLink,
@@ -112,6 +123,11 @@ pub(crate) const COMMANDS: &[CommandId] = &[
     CommandId::ResolveConflictOverwrite,
     CommandId::ResolveConflictSaveCopy,
     CommandId::CloseDocument,
+    CommandId::NextTab,
+    CommandId::PreviousTab,
+    CommandId::CloseOtherTabs,
+    CommandId::CloseTabsToRight,
+    CommandId::CloseAllTabs,
     CommandId::RecoverUnsaved,
     CommandId::FindInDocument,
     CommandId::ReplaceInDocument,
@@ -122,6 +138,12 @@ pub(crate) const COMMANDS: &[CommandId] = &[
     CommandId::OpenContentFinder,
     CommandId::SelectNextOccurrence,
     CommandId::CursorsAtLineEnds,
+    CommandId::MoveLineUp,
+    CommandId::MoveLineDown,
+    CommandId::DuplicateLine,
+    CommandId::ToggleWordWrap,
+    CommandId::NextDiagnostic,
+    CommandId::PreviousDiagnostic,
     CommandId::Bold,
     CommandId::Italic,
     CommandId::InsertLink,
@@ -398,9 +420,23 @@ impl CommandId {
             | Self::CloseFind
             | Self::GoToLine
             | Self::SelectNextOccurrence
-            | Self::CursorsAtLineEnds => state.editor_focused,
+            | Self::CursorsAtLineEnds
+            | Self::MoveLineUp
+            | Self::MoveLineDown
+            | Self::DuplicateLine => state.editor_focused,
+            Self::ToggleWordWrap | Self::NextDiagnostic | Self::PreviousDiagnostic => {
+                state.active_entry && state.workspace_mode == WorkspaceMode::Build
+            }
+            Self::NextTab
+            | Self::PreviousTab
+            | Self::CloseOtherTabs
+            | Self::CloseTabsToRight
+            | Self::CloseAllTabs => state.active_entry,
             Self::FocusSelectionToolbar => state.editor_focused && state.selection_nonempty,
-            Self::ToggleComment => state.editor_focused && state.markdown_document,
+            Self::ToggleComment => {
+                state.editor_focused
+                    && (state.markdown_document || state.workspace_mode == WorkspaceMode::Build)
+            }
             Self::OpenComponentBuilder => state.editor_focused && state.mdx_document,
             Self::CheckForUpdates => state.updates_configured,
             Self::ResolveConflictReload
@@ -443,6 +479,11 @@ impl CommandId {
             Self::ResolveConflictOverwrite => tr!("commands.label.overwrite_disk_with_edits"),
             Self::ResolveConflictSaveCopy => tr!("commands.label.save_edits_as_copy"),
             Self::CloseDocument => tr!("commands.label.close_file"),
+            Self::NextTab => tr!("commands.label.next_tab"),
+            Self::PreviousTab => tr!("commands.label.previous_tab"),
+            Self::CloseOtherTabs => tr!("commands.label.close_other_tabs"),
+            Self::CloseTabsToRight => tr!("commands.label.close_tabs_to_right"),
+            Self::CloseAllTabs => tr!("commands.label.close_all_tabs"),
             Self::RecoverUnsaved => tr!("commands.label.recover_unsaved_changes"),
             Self::FindInDocument => tr!("commands.label.find"),
             Self::ReplaceInDocument => tr!("commands.label.find_and_replace"),
@@ -453,6 +494,12 @@ impl CommandId {
             Self::OpenContentFinder => tr!("commands.label.content_finder"),
             Self::SelectNextOccurrence => tr!("commands.label.select_next_occurrence"),
             Self::CursorsAtLineEnds => tr!("commands.label.add_cursors_at_line_ends"),
+            Self::MoveLineUp => tr!("commands.label.move_line_up"),
+            Self::MoveLineDown => tr!("commands.label.move_line_down"),
+            Self::DuplicateLine => tr!("commands.label.duplicate_line"),
+            Self::ToggleWordWrap => tr!("commands.label.toggle_word_wrap"),
+            Self::NextDiagnostic => tr!("commands.label.next_diagnostic"),
+            Self::PreviousDiagnostic => tr!("commands.label.previous_diagnostic"),
             Self::Bold => tr!("commands.label.bold"),
             Self::Italic => tr!("commands.label.italic"),
             Self::InsertLink => tr!("commands.label.insert_link"),
@@ -648,6 +695,14 @@ impl CommandId {
                     "ctrl-shift-l"
                 }
             }
+            Self::MoveLineUp => "alt-up",
+            Self::MoveLineDown => "alt-down",
+            Self::DuplicateLine => "shift-alt-down",
+            Self::ToggleWordWrap => "alt-z",
+            Self::NextDiagnostic => "f8",
+            Self::PreviousDiagnostic => "shift-f8",
+            Self::NextTab => "ctrl-pagedown",
+            Self::PreviousTab => "ctrl-pageup",
             Self::Bold => {
                 if mac {
                     "cmd-b"
@@ -774,7 +829,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
     } else {
         "ctrl-/"
     };
-    cx.bind_keys([KeyBinding::new(mod_slash, ModSlash, Some("Astrolith"))]);
+    cx.bind_keys([
+        KeyBinding::new(mod_slash, ModSlash, Some("Astrolith")),
+        KeyBinding::new("ctrl-tab", CommandId::NextTab, Some("Astrolith")),
+        KeyBinding::new("ctrl-shift-tab", CommandId::PreviousTab, Some("Astrolith")),
+    ]);
     // The Content Finder's secondary Enter inserts a link instead of opening
     // the entry. It is scoped to the dialog, so ordinary Enter keeps working.
     let insert = if cfg!(target_os = "macos") {
@@ -833,6 +892,11 @@ pub(crate) fn install_menus(
                 CommandId::ResolveConflictOverwrite,
                 CommandId::ResolveConflictSaveCopy,
                 CommandId::CloseDocument,
+                CommandId::NextTab,
+                CommandId::PreviousTab,
+                CommandId::CloseOtherTabs,
+                CommandId::CloseTabsToRight,
+                CommandId::CloseAllTabs,
                 CommandId::DuplicateEntry,
                 CommandId::RenameEntry,
                 CommandId::DeleteEntry,
@@ -911,6 +975,7 @@ pub(crate) fn install_menus(
                 CommandId::TogglePreview,
                 CommandId::ToggleSourceControl,
                 CommandId::ToggleTerminal,
+                CommandId::ToggleWordWrap,
                 CommandId::FocusDocument,
                 CommandId::ResetLayout,
                 CommandId::ToggleFullscreen,
@@ -952,6 +1017,9 @@ pub(crate) fn install_menus(
                 CommandId::InsertLink,
                 CommandId::ToggleComment,
                 CommandId::OpenComponentBuilder,
+                CommandId::MoveLineUp,
+                CommandId::MoveLineDown,
+                CommandId::DuplicateLine,
             ],
             copyedit,
             availability,
@@ -984,6 +1052,8 @@ pub(crate) fn install_menus(
                 CommandId::OpenContentFinder,
                 CommandId::SelectNextOccurrence,
                 CommandId::CursorsAtLineEnds,
+                CommandId::NextDiagnostic,
+                CommandId::PreviousDiagnostic,
                 CommandId::FocusSelectionToolbar,
                 CommandId::ToggleFocusMode,
                 CommandId::ToggleTypewriterMode,
@@ -1098,6 +1168,11 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::ResolveConflictOverwrite
         | CommandId::ResolveConflictSaveCopy
         | CommandId::CloseDocument
+        | CommandId::NextTab
+        | CommandId::PreviousTab
+        | CommandId::CloseOtherTabs
+        | CommandId::CloseTabsToRight
+        | CommandId::CloseAllTabs
         | CommandId::RecoverUnsaved
         | CommandId::OpenProjectInIde
         | CommandId::OpenCollectionInIde
@@ -1113,6 +1188,7 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::TogglePreview
         | CommandId::ToggleSourceControl
         | CommandId::ToggleTerminal
+        | CommandId::ToggleWordWrap
         | CommandId::FocusDocument
         | CommandId::FocusSelectionToolbar
         | CommandId::ResetLayout
@@ -1125,6 +1201,9 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::InsertLink
         | CommandId::ToggleComment
         | CommandId::OpenComponentBuilder
+        | CommandId::MoveLineUp
+        | CommandId::MoveLineDown
+        | CommandId::DuplicateLine
         | CommandId::Heading1
         | CommandId::Heading2
         | CommandId::Heading3
@@ -1139,6 +1218,8 @@ pub(crate) fn command_group(command: CommandId) -> String {
         | CommandId::OpenContentFinder
         | CommandId::SelectNextOccurrence
         | CommandId::CursorsAtLineEnds
+        | CommandId::NextDiagnostic
+        | CommandId::PreviousDiagnostic
         | CommandId::ToggleFocusMode
         | CommandId::ToggleTypewriterMode
         | CommandId::ToggleCopyeditNouns

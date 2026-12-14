@@ -15,6 +15,8 @@ yet.
 | New file | Ctrl+N |
 | Save | Ctrl+S |
 | Close file | Ctrl+W |
+| Next tab | Ctrl+Page Down |
+| Previous tab | Ctrl+Page Up |
 | Commands… | Ctrl+P |
 | Preferences… | Ctrl+, |
 | Quit Astrolith | Ctrl+Q |
@@ -38,6 +40,7 @@ Switching modes keeps the open document, its caret, selection and history.
 | Toggle inspector | Ctrl+2 |
 | Toggle preview | Ctrl+Alt+P |
 | Toggle terminal | Ctrl+` |
+| Toggle word wrap | Alt+Z |
 | Focus document | Ctrl+0 |
 | Enter full screen | F11 |
 
@@ -70,11 +73,17 @@ the pinned editor API. See [Linux limits](guide.md#14-linux-limits-and-known-gap
 | Show completions | Ctrl+Space |
 | Go to definition | F12 |
 | Show code actions | Ctrl+. |
+| Move line up | Alt+Up |
+| Move line down | Alt+Down |
+| Duplicate line | Alt+Shift+Down |
+| Next diagnostic | F8 |
+| Previous diagnostic | Shift+F8 |
 
 Completions also appear automatically while typing. Hovering a symbol shows
-server documentation. The code actions above are part of the pinned editor and
-only do something in Build mode when a language server is installed for the
-open file.
+server documentation. `Ctrl+Tab` and `Ctrl+Shift+Tab` also cycle open tabs,
+and `Ctrl+/` toggles source comments in Build mode. The language-server actions
+above only do something in Build mode when a language server is installed for
+the open file.
 
 ## Formatting
 
@@ -107,6 +116,7 @@ The following commands are available from menus, the palette, the toolbar or
 context menus but have no default key binding:
 
 - Open recent projects, Reload collections, Toggle source control
+- Close other tabs, Close tabs to the right, Close all tabs
 - Duplicate file, Rename or move file…, Move file to Trash…, Reveal in file
   manager, Copy absolute path, Copy project-relative path
 - Recover unsaved changes…

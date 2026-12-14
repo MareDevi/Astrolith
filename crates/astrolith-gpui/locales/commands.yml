@@ -147,6 +147,50 @@ commands:
       en: "Close file"
       zh-CN: "关闭文件"
       ja: "ファイルを閉じる"
+    next_tab:
+      en: "Next tab"
+      zh-CN: "下一个标签页"
+      ja: "次のタブ"
+    previous_tab:
+      en: "Previous tab"
+      zh-CN: "上一个标签页"
+      ja: "前のタブ"
+    close_other_tabs:
+      en: "Close other tabs"
+      zh-CN: "关闭其他标签页"
+      ja: "他のタブを閉じる"
+    close_tabs_to_right:
+      en: "Close tabs to the right"
+      zh-CN: "关闭右侧标签页"
+      ja: "右側のタブを閉じる"
+    close_all_tabs:
+      en: "Close all tabs"
+      zh-CN: "关闭全部标签页"
+      ja: "すべてのタブを閉じる"
+    move_line_up:
+      en: "Move line up"
+      zh-CN: "上移行"
+      ja: "行を上に移動"
+    move_line_down:
+      en: "Move line down"
+      zh-CN: "下移行"
+      ja: "行を下に移動"
+    duplicate_line:
+      en: "Duplicate line"
+      zh-CN: "复制行"
+      ja: "行を複製"
+    toggle_word_wrap:
+      en: "Toggle word wrap"
+      zh-CN: "切换自动换行"
+      ja: "折り返しを切り替え"
+    next_diagnostic:
+      en: "Next diagnostic"
+      zh-CN: "下一个诊断"
+      ja: "次の診断"
+    previous_diagnostic:
+      en: "Previous diagnostic"
+      zh-CN: "上一个诊断"
+      ja: "前の診断"
     recover_unsaved_changes:
       en: "Recover unsaved changes…"
       zh-CN: "恢复未保存的更改…"

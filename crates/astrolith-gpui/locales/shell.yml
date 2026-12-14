@@ -209,6 +209,22 @@ shell:
       en: "Close %{name}"
       zh-CN: "关闭 %{name}"
       ja: "%{name} を閉じる"
+    close:
+      en: Close
+      zh-CN: 关闭
+      ja: 閉じる
+    close_others:
+      en: Close others
+      zh-CN: 关闭其他
+      ja: 他を閉じる
+    close_to_right:
+      en: Close to the right
+      zh-CN: 关闭右侧
+      ja: 右側を閉じる
+    close_all:
+      en: Close all
+      zh-CN: 全部关闭
+      ja: すべて閉じる
     toggle_terminal:
       en: Toggle terminal
       zh-CN: 切换终端

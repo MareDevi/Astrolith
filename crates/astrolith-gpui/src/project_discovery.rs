@@ -960,17 +960,61 @@ pub struct ActiveFrontmatter {
     /// Live editor text, including unsaved changes.
     pub text: String,
 }
-/// Project file extensions Build edits as retained text documents.
-const EDITABLE_SOURCE_EXTENSIONS: &[&str] = &[
-    "astro", "ts", "mts", "cts", "tsx", "jsx", "js", "mjs", "cjs", "json", "jsonc", "css", "scss",
-    "less", "html", "htm", "svelte", "vue", "md", "mdx", "yaml", "yml", "toml",
+/// Binary asset extensions that Build never opens as editable text buffers.
+const BINARY_ASSET_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "avif", "ico", "bmp", "tif", "tiff", "heic", "pdf",
+    "woff", "woff2", "ttf", "otf", "eot", "wasm", "exe", "dll", "so", "dylib", "bin", "o", "a",
+    "lib", "obj", "pdb", "class", "jar", "pyc", "zip", "tar", "gz", "tgz", "bz2", "xz", "zst",
+    "7z", "rar", "mp3", "mp4", "webm", "ogg", "wav", "flac", "m4a", "mov", "avi", "mkv", "sqlite",
+    "sqlite3", "db", "lockb",
 ];
 
-fn is_editable_extension(extension: &str) -> bool {
+/// Bounded prefix read when sniffing whether a project file is UTF-8 text.
+const TEXT_SNIFF_BYTES: usize = 8 * 1024;
+
+fn is_binary_extension(extension: &str) -> bool {
     let extension = extension.to_ascii_lowercase();
-    EDITABLE_SOURCE_EXTENSIONS
+    BINARY_ASSET_EXTENSIONS
         .iter()
         .any(|candidate| *candidate == extension)
+}
+
+/// Whether `path` on disk is a bounded, non-binary UTF-8 file Build can edit.
+pub(super) fn is_editable_text_file(path: &Path) -> bool {
+    use std::io::Read as _;
+
+    if path
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(is_binary_extension)
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() > MAX_DOCUMENT_BYTES as u64 {
+        return false;
+    }
+    let mut sample = Vec::with_capacity(metadata.len().min(TEXT_SNIFF_BYTES as u64) as usize);
+    if file
+        .take(TEXT_SNIFF_BYTES as u64)
+        .read_to_end(&mut sample)
+        .is_err()
+    {
+        return false;
+    }
+    if sample.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&sample) {
+        Ok(_) => true,
+        // A valid UTF-8 file may be split mid-codepoint at the sniff cap.
+        Err(error) => error.error_len().is_none() && sample.len() == TEXT_SNIFF_BYTES,
+    }
 }
 
 /// Upper bound on indexed entries scanned for corroborated imports.
@@ -1316,27 +1360,26 @@ impl ProjectWorkspace {
             .manifest
             .as_ref()
             .map(|manifest| manifest.root().to_path_buf());
-        let mut tabs = Vec::with_capacity(self.sessions.len());
-        for path in &self.tab_order {
-            let Some(session) = self.sessions.get(path) else {
+        let open_paths: Vec<PathBuf> = self
+            .tab_order
+            .iter()
+            .filter(|path| self.sessions.contains_key(*path))
+            .cloned()
+            .collect();
+        let labels =
+            crate::editor::code_edit::disambiguate_tab_labels(&open_paths, root.as_deref());
+        let mut tabs = Vec::with_capacity(open_paths.len());
+        for (path, label) in open_paths.into_iter().zip(labels) {
+            let Some(session) = self.sessions.get(&path) else {
                 continue;
             };
             let session = session.read(cx);
-            let relative = root
-                .as_ref()
-                .and_then(|root| path.strip_prefix(root).ok())
-                .unwrap_or(path);
-            let label = relative
-                .file_name()
-                .unwrap_or(relative.as_os_str())
-                .to_string_lossy()
-                .into_owned();
             tabs.push(OpenTab {
                 path: path.clone(),
                 label: label.into(),
                 collection: self
                     .session_collections
-                    .get(path)
+                    .get(&path)
                     .map(|collection| collection.as_str().into()),
                 dirty: session.dirty,
                 externally_changed: session.externally_changed,
@@ -2881,6 +2924,93 @@ impl ProjectWorkspace {
             cx.notify();
         });
     }
+    /// Activate the tab `delta` positions from the active tab, wrapping around.
+    pub(crate) fn activate_adjacent_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.tab_order.len();
+        if count <= 1 {
+            return;
+        }
+        let current = self
+            .active
+            .as_ref()
+            .and_then(|active| self.tab_order.iter().position(|path| path == active))
+            .unwrap_or(0);
+        let next = (current as isize + delta).rem_euclid(count as isize) as usize;
+        if let Some(target) = self.tab_order.get(next).cloned() {
+            self.activate_session(&target, window, cx);
+        }
+    }
+
+    /// Close every retained tab except `keep`, prompting for any dirty buffer.
+    pub(crate) fn close_other_tabs(
+        &mut self,
+        keep: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let targets: Vec<PathBuf> = self
+            .tab_order
+            .iter()
+            .filter(|path| path.as_path() != keep)
+            .cloned()
+            .collect();
+        self.close_tab_batch(targets, window, cx);
+    }
+
+    /// Close every retained tab to the right of `keep`, prompting for any dirty buffer.
+    pub(crate) fn close_tabs_to_right(
+        &mut self,
+        keep: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self
+            .tab_order
+            .iter()
+            .position(|path| path.as_path() == keep)
+        else {
+            return;
+        };
+        let targets = self.tab_order[index + 1..].to_vec();
+        self.close_tab_batch(targets, window, cx);
+    }
+
+    /// Close all retained tabs, prompting for any dirty buffer.
+    pub(crate) fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let targets = self.tab_order.clone();
+        self.close_tab_batch(targets, window, cx);
+    }
+
+    fn close_tab_batch(
+        &mut self,
+        targets: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut first_dirty = None;
+        for path in targets {
+            if self
+                .sessions
+                .get(&path)
+                .is_some_and(|session| session.read(cx).is_dirty())
+            {
+                if first_dirty.is_none() {
+                    first_dirty = Some(path);
+                }
+                continue;
+            }
+            self.remove_session_in(&path, Some(window), true, cx);
+        }
+        if let Some(dirty_path) = first_dirty {
+            self.close_path(dirty_path, window, cx);
+        }
+    }
+
     pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.active.clone() else {
             return;
@@ -2930,7 +3060,12 @@ impl ProjectWorkspace {
                                     .on_click(move |_, window, cx| {
                                         window.close_dialog(cx);
                                         let _ = discard_owner.update(cx, |this, cx| {
-                                            this.remove_session(&discard_path, cx)
+                                            this.remove_session_in(
+                                                &discard_path,
+                                                Some(window),
+                                                true,
+                                                cx,
+                                            )
                                         });
                                     }),
                             )
@@ -2959,10 +3094,19 @@ impl ProjectWorkspace {
                     )
             });
         } else {
-            self.remove_session(&path, cx);
+            self.remove_session_in(&path, Some(window), true, cx);
         }
     }
     fn remove_session(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        self.remove_session_in(path, None, true, cx);
+    }
+    fn remove_session_in(
+        &mut self,
+        path: &std::path::Path,
+        window: Option<&mut Window>,
+        activate_neighbor: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.recovery_tasks.remove(path);
         if let Some(session) = self.sessions.get(path) {
             let identity = session.read(cx).buffer.identity().clone();
@@ -2974,6 +3118,7 @@ impl ProjectWorkspace {
             // The server keeps running; only this document leaves it.
             self.detach_lsp_document(session, cx);
         }
+        let removed_index = self.tab_order.iter().position(|retained| retained == path);
         self.save_coordinator.forget(path);
         self.save_tasks.remove(path);
         self.sessions.remove(path);
@@ -2981,9 +3126,52 @@ impl ProjectWorkspace {
         self.session_collections.remove(path);
         self.tab_order.retain(|retained| retained != path);
         if self.active.as_deref() == Some(path) {
-            self.active = None;
-            self.document
-                .update(cx, |document, cx| document.clear_editor(cx));
+            let neighbor = activate_neighbor
+                .then(|| {
+                    removed_index
+                        .and_then(|index| {
+                            self.tab_order
+                                .get(index)
+                                .or_else(|| self.tab_order.last())
+                                .cloned()
+                        })
+                        .or_else(|| self.tab_order.last().cloned())
+                })
+                .flatten();
+            if let Some(neighbor) = neighbor {
+                if let Some(window) = window {
+                    self.active = None;
+                    self.activate_session(&neighbor, window, cx);
+                } else if let Some(session) = self.sessions.get(&neighbor).cloned() {
+                    self.active = Some(neighbor.clone());
+                    self.focus_collection_for(&neighbor, cx);
+                    self.install(&neighbor, session.clone(), cx);
+                    self.sync_lsp(cx);
+                    if session.read(cx).is_source_view() != self.source_view
+                        && let Some(handle) = self.window_handle
+                    {
+                        let target = neighbor.clone();
+                        let task = cx.spawn(async move |this, cx| {
+                            let _ = handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.active.as_deref() == Some(target.as_path()) {
+                                        this.activate_session(&target, window, cx);
+                                    }
+                                });
+                            });
+                        });
+                        self.retain_command_task(task);
+                    }
+                } else {
+                    self.active = None;
+                    self.document
+                        .update(cx, |document, cx| document.clear_editor(cx));
+                }
+            } else {
+                self.active = None;
+                self.document
+                    .update(cx, |document, cx| document.clear_editor(cx));
+            }
         }
         self.sync_tabs(cx);
         self.refresh_entry_selection(cx);
@@ -3518,6 +3706,62 @@ impl ProjectWorkspace {
         session.update(cx, |session, cx| session.cursors_at_line_ends(cx))
     }
 
+    /// Toggle line or block comments in the active Build source buffer.
+    pub(crate) fn toggle_source_comment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.active_session(cx) else {
+            return false;
+        };
+        session.update(cx, |session, cx| session.toggle_source_comment(window, cx))
+    }
+
+    /// Move the active selection's lines up or down by one line.
+    pub(crate) fn move_lines(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.active_session(cx) else {
+            return false;
+        };
+        session.update(cx, |session, cx| session.move_lines(up, window, cx))
+    }
+
+    /// Duplicate the active selection's lines immediately below.
+    pub(crate) fn duplicate_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.active_session(cx) else {
+            return false;
+        };
+        session.update(cx, |session, cx| session.duplicate_lines(window, cx))
+    }
+
+    /// Toggle soft wrap on the active Build source buffer.
+    pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.active_session(cx) else {
+            return false;
+        };
+        session.update(cx, |session, cx| session.toggle_soft_wrap(window, cx))
+    }
+
+    /// Jump to the next or previous diagnostic in the active source buffer.
+    pub(crate) fn jump_to_diagnostic(
+        &mut self,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = self.active_session(cx) else {
+            return false;
+        };
+        session.update(cx, |session, cx| {
+            session.jump_to_diagnostic(next, window, cx)
+        })
+    }
+
     /// Switch the active editor between complete source and writer projection.
     pub(crate) fn set_source_view(
         &mut self,
@@ -3634,17 +3878,20 @@ impl ProjectWorkspace {
         }
     }
 
-    /// Move the caret to a 1-based line in the active document.
-    pub(crate) fn go_to_line(
+    /// Move the caret to a 1-based line and optional 1-based column in the active document.
+    pub(crate) fn go_to_line_column(
         &mut self,
         line: usize,
+        column: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(session) = self.active_session(cx) else {
             return false;
         };
-        let moved = session.update(cx, |session, cx| session.go_to_line(line, window, cx));
+        let moved = session.update(cx, |session, cx| {
+            session.go_to_line_column(line, column, window, cx)
+        });
         if !moved {
             self.status = tr!("browser.status.line_outside_document", line = line);
         }
@@ -3652,7 +3899,7 @@ impl ProjectWorkspace {
         moved
     }
 
-    /// Prompt for a line number and move the caret there.
+    /// Prompt for a line number (or `line:col`) and move the caret there.
     pub(crate) fn open_go_to_line_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             return;
@@ -3668,23 +3915,26 @@ impl ProjectWorkspace {
             InputState::new(window, cx).placeholder(tr!("browser.dialog.line_number_placeholder"))
         });
         let focus_input = input.clone();
-        let submit: DialogSubmit = {
-            let owner = owner.clone();
-            let input = input.clone();
-            Rc::new(move |window: &mut Window, cx: &mut App| {
-                let typed = input.read(cx).value().to_string();
-                window.close_dialog(cx);
-                let _ = owner.update(cx, |project, cx| match typed.trim().parse::<usize>() {
-                    Ok(line) => {
-                        project.go_to_line(line, window, cx);
-                    }
-                    Err(_) => {
-                        project.status = tr!("browser.status.enter_line_number");
-                        cx.notify();
-                    }
-                });
-            })
-        };
+        let submit: DialogSubmit =
+            {
+                let owner = owner.clone();
+                let input = input.clone();
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let typed = input.read(cx).value().to_string();
+                    window.close_dialog(cx);
+                    let _ = owner.update(cx, |project, cx| {
+                        match crate::editor::code_edit::parse_line_column(&typed) {
+                            Some((line, column)) => {
+                                project.go_to_line_column(line, column, window, cx);
+                            }
+                            None => {
+                                project.status = tr!("browser.status.enter_line_number");
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+            };
         window.open_dialog(cx, move |dialog, _, _| {
             let ok_submit = submit.clone();
             let confirm_submit = submit.clone();
@@ -3791,7 +4041,7 @@ impl ProjectWorkspace {
             .collect();
         for path in stale {
             tracing::debug!(path = %path.display(), "closing a session no longer in the index");
-            self.remove_session(&path, cx);
+            self.remove_session_in(&path, None, false, cx);
         }
         if self
             .active
@@ -4779,20 +5029,45 @@ async fn open_directory(directory: &Path) -> Result<(), String> {
 mod tests {
     #[test]
     fn build_edits_text_sources_but_not_assets() {
-        use super::is_editable_extension;
-        for extension in [
-            "astro", "ts", "tsx", "js", "jsx", "mjs", "json", "css", "scss", "html", "svelte",
-            "vue", "md", "mdx", "yaml", "toml",
+        use super::{is_binary_extension, is_editable_text_file};
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "index.astro",
+            "app.ts",
+            "page.tsx",
+            "config.mjs",
+            "styles.scss",
+            "logo.svg",
+            "README",
+            ".gitignore",
+            ".env.local",
+            "Dockerfile",
+            "script.sh",
         ] {
-            assert!(is_editable_extension(extension), "{extension}");
+            let path = dir.path().join(name);
+            std::fs::write(&path, "hello\n").unwrap();
+            assert!(is_editable_text_file(&path), "{name} should be editable");
         }
-        for extension in ["png", "jpg", "woff2", "wasm", "svg", "exe"] {
-            assert!(!is_editable_extension(extension), "{extension}");
+        for extension in ["png", "jpg", "webp", "pdf", "woff2", "wasm", "exe", "bin"] {
+            assert!(is_binary_extension(extension), "{extension}");
+            assert!(
+                is_binary_extension(&extension.to_ascii_uppercase()),
+                "binary extension check is case-insensitive"
+            );
+            let path = dir.path().join(format!("asset.{extension}"));
+            std::fs::write(&path, "not even binary bytes").unwrap();
+            assert!(
+                !is_editable_text_file(&path),
+                "asset.{extension} must stay readonly"
+            );
         }
-        assert!(
-            is_editable_extension("ASTRO"),
-            "extensions are case-insensitive"
-        );
+        let nul_file = dir.path().join("nul.txt");
+        std::fs::write(&nul_file, b"abc\0def").unwrap();
+        assert!(!is_editable_text_file(&nul_file));
+
+        let non_utf8 = dir.path().join("bad.txt");
+        std::fs::write(&non_utf8, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(!is_editable_text_file(&non_utf8));
     }
     use super::*;
     use astrolith_core::SourcePath;
@@ -9063,5 +9338,87 @@ export const collections = {blog, dataAuthors};
             before,
             "placeholder navigation must not edit the source"
         );
+    }
+
+    #[gpui_kit::test]
+    async fn remove_session_activates_adjacent_tab_and_sync_tabs_disambiguates_basenames(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = fixture();
+        let file_a = dir.path().join("src/pages/blog/index.astro");
+        let file_b = dir.path().join("src/pages/docs/index.astro");
+        let file_c = dir.path().join("src/pages/about.astro");
+        for path in [&file_a, &file_b, &file_c] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "<main>ok</main>\n").unwrap();
+        }
+        let (handle, view) = mount(cx);
+        open_project_and_wait(cx, handle, &view, dir.path()).await;
+
+        let path_a = std::fs::canonicalize(&file_a).unwrap();
+        let path_b = std::fs::canonicalize(&file_b).unwrap();
+        let path_c = std::fs::canonicalize(&file_c).unwrap();
+
+        for path in [&path_a, &path_b, &path_c] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.open_project_source(path.clone(), window, cx).unwrap();
+                });
+            })
+            .unwrap();
+            wait_for_session(cx, &view, path).await;
+        }
+
+        // Duplicate basenames ("index.astro") are disambiguated with minimal parent segments;
+        // unique basenames ("about.astro") keep their plain filename.
+        let labels: Vec<String> = view.read_with(cx, |view, _| {
+            view.open_tabs()
+                .iter()
+                .map(|tab| tab.label.to_string())
+                .collect()
+        });
+        assert_eq!(
+            labels,
+            vec!["blog/index.astro", "docs/index.astro", "about.astro"]
+        );
+
+        // Activate the middle tab (B) and close it -> activates right neighbor (C).
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.activate_session(&path_b, window, cx);
+                assert_eq!(view.active_path().as_ref(), Some(&path_b));
+                view.close_active(window, cx);
+            });
+        })
+        .unwrap();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_path()),
+            Some(path_c.clone())
+        );
+        // Now only one index.astro remains, so its tab label simplifies back to "index.astro".
+        let labels: Vec<String> = view.read_with(cx, |view, _| {
+            view.open_tabs()
+                .iter()
+                .map(|tab| tab.label.to_string())
+                .collect()
+        });
+        assert_eq!(labels, vec!["index.astro", "about.astro"]);
+
+        // Closing the rightmost active tab (C) activates its left neighbor (A).
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.close_active(window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            view.read_with(cx, |view, _| view.active_path()),
+            Some(path_a)
+        );
+
+        // Closing the final tab clears the active editor cleanly.
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.close_active(window, cx));
+        })
+        .unwrap();
+        assert_eq!(view.read_with(cx, |view, _| view.active_path()), None);
     }
 }

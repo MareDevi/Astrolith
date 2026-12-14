@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Pure IDE code-editing operations independent of GPUI views and state.
 //!
 //! Each edit transforms a source string and byte selection into a new string

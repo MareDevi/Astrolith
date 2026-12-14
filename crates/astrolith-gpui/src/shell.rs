@@ -66,6 +66,7 @@ use gpui_kit::component::{
     dock::{BasePanelView, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, panel_handle},
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     spinner::Spinner,
     status_bar::StatusBar,
@@ -74,9 +75,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext, Bounds, Context, Entity,
-    ExternalPaths, FocusHandle, Focusable, IntoElement, PathPromptOptions, Pixels, Render,
-    ScrollHandle, SharedString, Subscription, Task, TestSupportExt, WeakFocusHandle, Window,
-    WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, rems, size,
+    ExternalPaths, FocusHandle, Focusable, IntoElement, MouseButton, PathPromptOptions, Pixels,
+    Render, ScrollHandle, SharedString, Subscription, Task, TestSupportExt, WeakFocusHandle,
+    Window, WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, rems, size,
 };
 
 /// Height of the top title bar in rem.
@@ -2186,15 +2187,26 @@ impl Shell {
                                 .track_scroll(&self.build_tabs)
                                 .max_width(rems(12.5).to_pixels(window.rem_size()))
                                 .border_b_0()
-                                .children(tabs.iter().map(|tab| {
+                                .children(tabs.iter().enumerate().map(|(index, tab)| {
                                     let path = tab.path.clone();
                                     let activate_path = path.clone();
                                     let activate_project = project.clone();
+                                    let middle_path = path.clone();
+                                    let middle_project = project.clone();
+                                    let menu_path = path.clone();
+                                    let menu_project = project.clone();
                                     let close_owner = cx.weak_entity();
                                     let close_project = project.clone();
                                     let selected = active.as_ref() == Some(&tab.path);
+                                    let total_tabs = tabs.len();
+                                    let can_close_others = total_tabs > 1;
+                                    let can_close_right = index + 1 < total_tabs;
+                                    let tab_menu_id = SharedString::from(format!(
+                                        "build-tab-menu-{}",
+                                        path.display()
+                                    ));
                                     Tab::new()
-                                        .label(tab.label.clone())
+                                        .aria_label(tab.label.clone())
                                         .selected(selected)
                                         .when(tab.dirty, |tab| {
                                             tab.prefix(
@@ -2204,11 +2216,182 @@ impl Shell {
                                                     .bg(cx.theme().foreground),
                                             )
                                         })
+                                        .on_mouse_down(
+                                            MouseButton::Middle,
+                                            move |_, window, cx| {
+                                                middle_project.update(cx, |project, cx| {
+                                                    project.close_path(
+                                                        middle_path.clone(),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            },
+                                        )
                                         .on_click(move |_, window, cx| {
                                             activate_project.update(cx, |project, cx| {
                                                 project.activate_session(&activate_path, window, cx)
                                             });
                                         })
+                                        .child(
+                                            div()
+                                                .id(tab_menu_id)
+                                                .size_full()
+                                                .min_w_0()
+                                                .h_flex()
+                                                .items_center()
+                                                .context_menu(
+                                                    move |menu: PopupMenu,
+                                                          _: &mut Window,
+                                                          _: &mut Context<PopupMenu>| {
+                                                        let close_path = menu_path.clone();
+                                                        let close_project = menu_project.clone();
+                                                        let others_path = menu_path.clone();
+                                                        let others_project = menu_project.clone();
+                                                        let right_path = menu_path.clone();
+                                                        let right_project = menu_project.clone();
+                                                        let all_project = menu_project.clone();
+                                                        let rel_path = menu_path.clone();
+                                                        let rel_project = menu_project.clone();
+                                                        let abs_path = menu_path.clone();
+                                                        let abs_project = menu_project.clone();
+                                                        let reveal_path = menu_path.clone();
+                                                        let reveal_project = menu_project.clone();
+                                                        menu.item(
+                                                            PopupMenuItem::new(tr!(
+                                                                "shell.tabs.close"
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                close_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.close_path(
+                                                                            close_path.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(tr!(
+                                                                "shell.tabs.close_others"
+                                                            ))
+                                                            .disabled(!can_close_others)
+                                                            .on_click(move |_, window, cx| {
+                                                                others_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.close_other_tabs(
+                                                                            &others_path,
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(tr!(
+                                                                "shell.tabs.close_to_right"
+                                                            ))
+                                                            .disabled(!can_close_right)
+                                                            .on_click(move |_, window, cx| {
+                                                                right_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.close_tabs_to_right(
+                                                                            &right_path,
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(tr!(
+                                                                "shell.tabs.close_all"
+                                                            ))
+                                                            .on_click(move |_, window, cx| {
+                                                                all_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.close_all_tabs(
+                                                                            window, cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                CommandId::CopyPathRelative.label(),
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                rel_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.entry_command(
+                                                                            CommandId::CopyPathRelative,
+                                                                            Some(rel_path.clone()),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                CommandId::CopyPathAbsolute.label(),
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                abs_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.entry_command(
+                                                                            CommandId::CopyPathAbsolute,
+                                                                            Some(abs_path.clone()),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(
+                                                                CommandId::RevealEntry.label(),
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                reveal_project.update(
+                                                                    cx,
+                                                                    |project, cx| {
+                                                                        project.entry_command(
+                                                                            CommandId::RevealEntry,
+                                                                            Some(
+                                                                                reveal_path.clone(),
+                                                                            ),
+                                                                            window,
+                                                                            cx,
+                                                                        )
+                                                                    },
+                                                                );
+                                                            }),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .whitespace_nowrap()
+                                                        .text_ellipsis()
+                                                        .child(tab.label.clone()),
+                                                ),
+                                        )
                                         .suffix(
                                             Button::new(SharedString::from(
                                                 Self::build_tab_close_id(&path),
@@ -3579,6 +3762,34 @@ impl Shell {
                 self.project
                     .update(cx, |project, cx| project.close_active(window, cx));
             }
+            CommandId::NextTab => {
+                self.project.update(cx, |project, cx| {
+                    project.activate_adjacent_tab(1, window, cx)
+                });
+            }
+            CommandId::PreviousTab => {
+                self.project.update(cx, |project, cx| {
+                    project.activate_adjacent_tab(-1, window, cx)
+                });
+            }
+            CommandId::CloseOtherTabs => {
+                if let Some(active) = self.project.read(cx).active_path() {
+                    self.project.update(cx, |project, cx| {
+                        project.close_other_tabs(&active, window, cx)
+                    });
+                }
+            }
+            CommandId::CloseTabsToRight => {
+                if let Some(active) = self.project.read(cx).active_path() {
+                    self.project.update(cx, |project, cx| {
+                        project.close_tabs_to_right(&active, window, cx)
+                    });
+                }
+            }
+            CommandId::CloseAllTabs => {
+                self.project
+                    .update(cx, |project, cx| project.close_all_tabs(window, cx));
+            }
             CommandId::RecoverUnsaved => {
                 self.project
                     .update(cx, |project, cx| project.recover_pending(window, cx));
@@ -3704,6 +3915,36 @@ impl Shell {
             CommandId::CursorsAtLineEnds => {
                 self.project
                     .update(cx, |project, cx| project.cursors_at_line_ends(cx));
+            }
+            CommandId::MoveLineUp => {
+                self.project
+                    .update(cx, |project, cx| project.move_lines(true, window, cx));
+            }
+            CommandId::MoveLineDown => {
+                self.project
+                    .update(cx, |project, cx| project.move_lines(false, window, cx));
+            }
+            CommandId::DuplicateLine => {
+                self.project
+                    .update(cx, |project, cx| project.duplicate_lines(window, cx));
+            }
+            CommandId::ToggleWordWrap => {
+                self.project
+                    .update(cx, |project, cx| project.toggle_soft_wrap(window, cx));
+            }
+            CommandId::NextDiagnostic => {
+                self.project.update(cx, |project, cx| {
+                    project.jump_to_diagnostic(true, window, cx)
+                });
+            }
+            CommandId::PreviousDiagnostic => {
+                self.project.update(cx, |project, cx| {
+                    project.jump_to_diagnostic(false, window, cx)
+                });
+            }
+            CommandId::ToggleComment if self.mode == WorkspaceMode::Build => {
+                self.project
+                    .update(cx, |project, cx| project.toggle_source_comment(window, cx));
             }
             CommandId::Bold
             | CommandId::Italic
@@ -4120,10 +4361,16 @@ impl Shell {
         }
     }
 
-    /// `Mod+/` dispatch: a comment in `.md`, the component builder in `.mdx`.
+    /// `Mod+/` dispatch: source comment in Build, Markdown comment in `.md`,
+    /// and the component builder in `.mdx`.
     fn mod_slash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let availability = self.project.read(cx).command_availability(cx, window);
         if !availability.editor_focused {
+            return;
+        }
+        if self.mode == WorkspaceMode::Build {
+            self.project
+                .update(cx, |project, cx| project.toggle_source_comment(window, cx));
             return;
         }
         if availability.markdown_document {
@@ -4475,7 +4722,12 @@ fn command_icon(command: CommandId) -> IconName {
         CommandId::ResolveConflictReload => IconName::RotateCcw,
         CommandId::ResolveConflictOverwrite => IconName::Save,
         CommandId::ResolveConflictSaveCopy => IconName::Copy,
-        CommandId::CloseDocument => IconName::X,
+        CommandId::CloseDocument
+        | CommandId::CloseOtherTabs
+        | CommandId::CloseTabsToRight
+        | CommandId::CloseAllTabs => IconName::X,
+        CommandId::NextTab => IconName::ChevronRight,
+        CommandId::PreviousTab => IconName::ArrowLeft,
         CommandId::RecoverUnsaved => IconName::RotateCcw,
         CommandId::OpenPalette => IconName::Command,
         CommandId::WorkspaceWriting => IconName::Feather,
@@ -4502,6 +4754,11 @@ fn command_icon(command: CommandId) -> IconName {
         CommandId::OpenContentFinder => IconName::FileSearch,
         CommandId::SelectNextOccurrence => IconName::TextCursor,
         CommandId::CursorsAtLineEnds => IconName::List,
+        CommandId::MoveLineUp => IconName::ChevronUp,
+        CommandId::MoveLineDown => IconName::ChevronDown,
+        CommandId::DuplicateLine => IconName::Copy,
+        CommandId::ToggleWordWrap => IconName::Type,
+        CommandId::NextDiagnostic | CommandId::PreviousDiagnostic => IconName::TriangleAlert,
         CommandId::Bold => IconName::Bold,
         CommandId::Italic => IconName::Italic,
         CommandId::InsertLink => IconName::Link,

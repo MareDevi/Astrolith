@@ -13,15 +13,18 @@ use astrolith_document::{
 };
 use astrolith_lsp::{ClientHandle, LanguageId};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::highlighter::DiagnosticSeverity;
 use gpui_kit::component::input::{
-    EditorState, InputEvent, Position, RangeDecoration, RangeDecorationCollection,
-    RangeDecorationStyle, Rope, RopeExt,
+    EditorState, InputEvent, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+    OverviewRulerLane, Position, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    Rope, RopeExt, TabSize, WrappingIndent,
 };
 use gpui_kit::{
     App, AppContext, Context, Entity, EntityInputHandler, EventEmitter, Focusable, Pixels, Point,
     SharedString, Subscription, Task, Window, point, px,
 };
 
+use crate::editor::code_edit::{self, CommentSyntax};
 use crate::editor::component_builder::snippets::PreparedInsertion;
 use crate::editor::lsp::ProviderSupport;
 
@@ -79,9 +82,16 @@ pub(crate) struct DocumentSession {
     source_view: bool,
     /// Syntax language the complete-source view highlights.
     language: SharedString,
-    /// The active selection and the end of the occurrence `select_next_occurrence`
-    /// added last, so a repeated press continues instead of finding it again.
-    next_occurrence: Option<(Range<usize>, usize)>,
+    /// Complete-source editor presentation settings retained per session.
+    source_soft_wrap: bool,
+    source_tab_size: usize,
+    source_hard_tabs: bool,
+    /// Overview-ruler diagnostic markers bound to the editor that owns them.
+    overview_diagnostics: Option<(gpui_kit::EntityId, OverviewRulerDecorationCollection)>,
+    /// The active selection, the end of the last occurrence `select_next_occurrence`
+    /// added, and all excluded ranges so repeated presses advance and wrap without
+    /// duplicating ranges. Dropped whenever the primary selection changes.
+    next_occurrence: Option<(Range<usize>, usize, Vec<Range<usize>>)>,
     /// Set while the editor text is known to diverge from the projection because
     /// an edit was refused. Every absorb is blocked until a rebuild puts the
     /// editor back on the authoritative source.
@@ -147,6 +157,23 @@ pub(crate) struct DocumentSession {
     _history_keys: Subscription,
     _writer_keys: Subscription,
 }
+/// Editor cursor, buffer, and diagnostic status for persistent chrome.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EditorStatusSnapshot {
+    pub line: u32,
+    pub column: u32,
+    pub selected_chars: usize,
+    pub line_ending: &'static str,
+    pub language: SharedString,
+    pub language_display: &'static str,
+    pub tab_size: usize,
+    pub hard_tabs: bool,
+    pub soft_wrap: bool,
+    pub error_count: usize,
+    pub warning_count: usize,
+}
+
 /// The editor and selection captured before a clipboard asset is copied.
 pub(crate) struct PasteLocation {
     editor: gpui_kit::EntityId,
@@ -536,6 +563,10 @@ impl DocumentSession {
             writer_preedit: None,
             source_view: false,
             language,
+            source_soft_wrap: false,
+            source_tab_size: 2,
+            source_hard_tabs: false,
+            overview_diagnostics: None,
             next_occurrence: None,
             refused: false,
             notice,
@@ -684,23 +715,57 @@ impl DocumentSession {
         self.kind
     }
 
-    /// Number of lines in the visible text, at least one.
-    pub(crate) fn line_count(&self, _: &App) -> usize {
-        self.counts.lines
+    /// Number of lines in the active editor text, at least one.
+    pub(crate) fn line_count(&self, cx: &App) -> usize {
+        self.editor.read(cx).text().lines_len().max(1)
     }
 
-    /// One-based line and column of the primary cursor in the visible text.
+    /// One-based line and column of the primary cursor in the active editor.
     pub(crate) fn cursor_line_column(&self, cx: &App) -> (u32, u32) {
-        let visible = self.editor.read(cx).text().to_string();
-        let offset = self.editor.read(cx).cursor().min(visible.len());
-        let prefix = &visible[..offset];
-        let line = prefix.matches('\n').count() as u32 + 1;
-        let column = prefix
-            .rsplit('\n')
-            .next()
-            .map(|line| line.chars().count() as u32 + 1)
-            .unwrap_or(1);
-        (line, column)
+        let pos = self.editor.read(cx).cursor_position();
+        (pos.line + 1, pos.character + 1)
+    }
+
+    /// Snapshot of cursor, buffer formatting, language, and diagnostic counts.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn status_snapshot(&self, cx: &App) -> EditorStatusSnapshot {
+        let editor = self.editor.read(cx);
+        let pos = editor.cursor_position();
+        let selection = editor.selected_range();
+        let selected_chars = if selection.is_empty() {
+            0
+        } else {
+            editor
+                .text()
+                .try_slice(selection)
+                .map_or(0, |slice| slice.len_chars())
+        };
+        let mut error_count = 0;
+        let mut warning_count = 0;
+        if let Some(diagnostics) = editor.diagnostics() {
+            for entry in diagnostics.iter() {
+                match entry.severity {
+                    DiagnosticSeverity::Error => error_count += 1,
+                    DiagnosticSeverity::Warning => warning_count += 1,
+                    DiagnosticSeverity::Info | DiagnosticSeverity::Hint => {}
+                }
+            }
+        }
+        let path = self.buffer.identity().canonical_source().as_str();
+        let language_display = language_display_for(path, self.language.as_ref());
+        EditorStatusSnapshot {
+            line: pos.line + 1,
+            column: pos.character + 1,
+            selected_chars,
+            line_ending: code_edit::detect_line_ending(self.buffer.current_text()),
+            language: self.language.clone(),
+            language_display,
+            tab_size: self.source_tab_size,
+            hard_tabs: self.source_hard_tabs,
+            soft_wrap: self.source_soft_wrap,
+            error_count,
+            warning_count,
+        }
     }
 
     /// Apply one formatting command as one undo transaction.
@@ -837,55 +902,57 @@ impl DocumentSession {
         });
     }
 
-    /// Select the next occurrence of the active selection, if there is one.
+    /// Select the word under the cursor when empty, or the next occurrence of
+    /// the active selection with wrap-around.
     ///
-    /// Only the active selection is read: the pinned facade cannot enumerate
-    /// the cursor set (see `docs/technical/editor-capabilities.md` §6 B1), so
-    /// repeating this over every existing cursor is unavailable by design.
-    /// Because `add_selection` keeps the original selection active, the search
-    /// continues from the end of the last range this command added; the record
-    /// is dropped as soon as the active selection changes.
+    /// Operates on the active editor's live text so Build mode edits with
+    /// frontmatter never drift. Because `add_selection` keeps the primary
+    /// selection active, tracked ranges skip already-selected occurrences until
+    /// the primary selection changes.
     ///
-    /// Returns the range that was added.
+    /// Returns the range that was selected or added.
     pub(crate) fn select_next_occurrence(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        let selection = self.editor.read(cx).selected_range();
+        let (text, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text().to_string(), editor.selected_range())
+        };
         if selection.is_empty() {
-            return None;
+            let word = code_edit::word_range_at(&text, selection.start)?;
+            self.editor
+                .update(cx, |editor, cx| editor.set_selected_range(word.clone(), cx));
+            let active = self.editor.read(cx).selected_range();
+            self.next_occurrence = Some((active.clone(), active.end, vec![active]));
+            return Some(word);
         }
-        let from = match &self.next_occurrence {
-            Some((active, end)) if *active == selection => *end,
-            _ => selection.end,
+        let (from, mut excluded) = match &self.next_occurrence {
+            Some((active, end, excluded)) if *active == selection => (*end, excluded.clone()),
+            _ => (selection.end, vec![selection.clone()]),
         };
-        let range = {
-            let visible = self.projection.visible.as_str();
-            let needle = visible.get(selection.clone())?;
-            visible
-                .get(from..)?
-                .find(needle)
-                .map(|offset| from + offset..from + offset + needle.len())
-        };
-        let range = range?;
+        let needle = text.get(selection.clone())?;
+        let range = code_edit::next_occurrence_range(&text, needle, from, &excluded)?;
         self.editor
             .update(cx, |editor, cx| editor.add_selection(range.clone(), cx));
         let active = self.editor.read(cx).selected_range();
-        self.next_occurrence = Some((active, range.end));
+        excluded.push(range.clone());
+        self.next_occurrence = Some((active, range.end, excluded));
         Some(range)
     }
 
     /// Replace the cursor set with cursors at the line ends of the main selection.
     ///
-    /// Upstream defines this from the main selection only, which is exactly
-    /// what the public selection accessors expose: the cursor set covers every
-    /// line the selection spans, up to and including the line holding its end.
-    /// Returns the cursor count.
+    /// Operates on the active editor's live text so frontmatter offsets in Build
+    /// mode never corrupt cursor placement. Returns the cursor count.
     pub(crate) fn cursors_at_line_ends(&mut self, cx: &mut Context<Self>) -> usize {
-        let selection = self.editor.read(cx).selected_range();
+        let (visible, selection) = {
+            let editor = self.editor.read(cx);
+            (editor.text().to_string(), editor.selected_range())
+        };
         let mut line_ends = Vec::new();
         {
-            let visible = self.projection.visible.as_str();
+            let visible = visible.as_str();
             let end = selection.end.min(visible.len());
             let Some(head) = visible.get(..selection.start.min(visible.len())) else {
                 return 0;
@@ -930,22 +997,214 @@ impl DocumentSession {
     }
 
     /// Move the caret to a 1-based line number, reporting whether it exists.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn go_to_line(
         &mut self,
         line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.go_to_line_column(line, None, window, cx)
+    }
+
+    /// Move the caret to a 1-based line and optional 1-based column, unfolding
+    /// any enclosing fold before placing the cursor.
+    pub(crate) fn go_to_line_column(
+        &mut self,
+        line: usize,
+        column: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if line == 0 {
             return false;
         }
-        let lines = self.counts.lines;
+        let lines = self.line_count(cx);
         if line > lines {
             return false;
         }
-        let target = Position::new((line - 1) as u32, 0);
+        let row = line - 1;
+        let max_col = {
+            let text = self.editor.read(cx).text();
+            let slice = text.slice_line(row);
+            let mut chars = slice.len_chars();
+            if chars > 0
+                && slice.len() > 0
+                && slice.is_char_boundary(slice.len() - 1)
+                && slice.char(slice.len() - 1) == '\r'
+            {
+                chars -= 1;
+            }
+            chars
+        };
+        let col = column.unwrap_or(1).saturating_sub(1).min(max_col);
+        let target = Position::new(row as u32, col as u32);
         self.editor.update(cx, |editor, cx| {
-            editor.set_cursor_position(target, window, cx)
+            editor.unfold_at(target, cx);
+            editor.set_cursor_position(target, window, cx);
+        });
+        true
+    }
+
+    /// Toggle line or block comments for the active source language.
+    pub(crate) fn toggle_source_comment(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let path = self.buffer.identity().canonical_source().as_str();
+        let Some(syntax) = comment_syntax_for(path, self.language.as_ref()) else {
+            return false;
+        };
+        self.patch_complete_with_selection(window, cx, |source, selection| {
+            code_edit::toggle_source_comment(source, selection, syntax)
+                .map(|result| (result.text, Some(result.selection)))
+                .ok_or_else(String::new)
+        })
+        .is_ok()
+    }
+
+    /// Move lines covered by the active selection one line up or down.
+    pub(crate) fn move_lines(
+        &mut self,
+        up: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.apply_line_transform(window, cx, |text, selection| {
+            code_edit::move_lines(text, selection, up)
+        })
+    }
+
+    /// Duplicate lines covered by the active selection immediately below.
+    pub(crate) fn duplicate_lines(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.apply_line_transform(window, cx, code_edit::duplicate_selection_or_lines)
+    }
+
+    fn apply_line_transform(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        transform: impl FnOnce(&str, Range<usize>) -> Option<code_edit::TextEditResult>,
+    ) -> bool {
+        if self.source_view {
+            return self
+                .patch_complete_with_selection(window, cx, |source, selection| {
+                    transform(source, selection)
+                        .map(|result| (result.text, Some(result.selection)))
+                        .ok_or_else(String::new)
+                })
+                .is_ok();
+        }
+        self.absorb(cx);
+        let selection = self.editor.read(cx).selected_range();
+        let Some(result) = transform(&self.projection.visible, selection) else {
+            return false;
+        };
+        let Some((range, _, replacement)) = source_diff(&self.projection.visible, &result.text)
+        else {
+            return false;
+        };
+        let outcome = FormatOutcome {
+            replacement,
+            range,
+            selection: result.selection,
+        };
+        if self.mapped_source(&outcome).is_err() {
+            cx.emit(SessionChanged);
+            cx.notify();
+            return false;
+        }
+        self.apply_outcome(&outcome, false, window, cx);
+        self.absorb(cx);
+        self.refresh_copyedit(cx);
+        self.refresh_writer(cx);
+        self.dirty = self.buffer.is_dirty();
+        cx.emit(SessionChanged);
+        cx.notify();
+        true
+    }
+
+    /// Toggle soft wrap on the source editor, returning the new state.
+    pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.source_soft_wrap = !self.source_soft_wrap;
+        let wrap = self.source_soft_wrap;
+        if let Some(source_editor) = &self.source_editor {
+            source_editor.update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
+        }
+        cx.emit(SessionChanged);
+        cx.notify();
+        wrap
+    }
+
+    /// Update source editor tab width and soft/hard tab mode.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_indentation(
+        &mut self,
+        tab_size: usize,
+        hard_tabs: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_size = tab_size.clamp(1, 16);
+        self.source_tab_size = tab_size;
+        self.source_hard_tabs = hard_tabs;
+        if let Some(source_editor) = &self.source_editor {
+            source_editor.update(cx, |editor, cx| {
+                editor.set_tab_size(
+                    TabSize {
+                        tab_size,
+                        hard_tabs,
+                    },
+                    cx,
+                );
+            });
+        }
+        cx.emit(SessionChanged);
+        cx.notify();
+    }
+
+    /// Jump to the next or previous diagnostic with wrap-around, unfolding as needed.
+    pub(crate) fn jump_to_diagnostic(
+        &mut self,
+        next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = {
+            let editor = self.editor.read(cx);
+            let cursor = editor.cursor();
+            let Some(diagnostics) = editor.diagnostics() else {
+                return false;
+            };
+            let mut items: Vec<(usize, Position)> = diagnostics
+                .iter()
+                .map(|entry| (entry.range.start, entry.diagnostic.range.start))
+                .collect();
+            if items.is_empty() {
+                return false;
+            }
+            items.sort_by_key(|(offset, _)| *offset);
+            if next {
+                items
+                    .iter()
+                    .find(|(offset, _)| *offset > cursor)
+                    .or_else(|| items.first())
+                    .map(|(_, pos)| *pos)
+            } else {
+                items
+                    .iter()
+                    .rev()
+                    .find(|(offset, _)| *offset < cursor)
+                    .or_else(|| items.last())
+                    .map(|(_, pos)| *pos)
+            }
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        self.editor.update(cx, |editor, cx| {
+            editor.unfold_at(target, cx);
+            editor.set_cursor_position(target, window, cx);
         });
         true
     }
@@ -1755,6 +2014,11 @@ impl DocumentSession {
         cx: &mut Context<Self>,
     ) {
         self.kind = kind_for(identity.canonical_source().as_str());
+        self.language = editor_language(identity.canonical_source().as_str());
+        let language = self.language.clone();
+        if let Some(source_editor) = &self.source_editor {
+            source_editor.update(cx, |editor, cx| editor.set_highlighter(language, cx));
+        }
         self.buffer.retarget(identity);
         self.rebuild_projection(window, cx);
         self.refresh_copyedit(cx);
@@ -2102,6 +2366,11 @@ impl DocumentSession {
                 None => {
                     let text = self.buffer.current_text().to_owned();
                     let language = self.language.clone();
+                    let tab_size = TabSize {
+                        tab_size: self.source_tab_size,
+                        hard_tabs: self.source_hard_tabs,
+                    };
+                    let soft_wrap = self.source_soft_wrap;
                     let editor = cx.new(|cx| {
                         EditorState::new(window, cx)
                             .language(language)
@@ -2111,7 +2380,11 @@ impl DocumentSession {
                             .searchable(true)
                             .auto_close(true)
                             .smart_indent(true)
-                            .soft_wrap(false)
+                            .scroll_beyond_last_line(Some(5))
+                            .cursor_surrounding_lines(Some(3))
+                            .wrapping_indent(WrappingIndent::Same)
+                            .tab_size(tab_size)
+                            .soft_wrap(soft_wrap)
                             .default_value(text)
                     });
                     self.watch_source_editor(&editor, window, cx);
@@ -2340,6 +2613,9 @@ impl DocumentSession {
         self.lsp_diagnostic_version = None;
         self.lsp_failure_seen = false;
         self.lsp_status = LspStatus::Inactive;
+        if let Some((_, collection)) = self.overview_diagnostics.take() {
+            collection.dispose(cx);
+        }
         let attachment = self.lsp.take()?;
         crate::editor::lsp::uninstall(&self.editor, cx);
         cx.notify();
@@ -2386,6 +2662,50 @@ impl DocumentSession {
         }
         self.lsp_diagnostic_version = version;
         crate::editor::lsp::apply_diagnostics(&self.editor, &diagnostics, cx);
+        self.sync_overview_diagnostics(cx);
+    }
+
+    fn sync_overview_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let editor_id = self.editor.entity_id();
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+        let decorations: Vec<OverviewRulerDecoration> = self
+            .editor
+            .read(cx)
+            .diagnostics()
+            .map(|set| {
+                set.iter()
+                    .map(|entry| {
+                        let color = match entry.severity {
+                            DiagnosticSeverity::Error => danger,
+                            DiagnosticSeverity::Warning => warning,
+                            DiagnosticSeverity::Info | DiagnosticSeverity::Hint => info,
+                        };
+                        OverviewRulerDecoration::new(entry.range.clone())
+                            .with_lane(OverviewRulerLane::Right)
+                            .with_color(color)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some((bound_id, collection)) = &self.overview_diagnostics {
+            if *bound_id == editor_id {
+                collection.set(decorations, cx);
+                return;
+            }
+            if let Some((_, old)) = self.overview_diagnostics.take() {
+                old.dispose(cx);
+            }
+        }
+        if decorations.is_empty() {
+            return;
+        }
+        let collection = self.editor.update(cx, |editor, cx| {
+            editor.create_overview_ruler_decorations_collection(decorations, cx)
+        });
+        self.overview_diagnostics = Some((editor_id, collection));
     }
 
     /// Focus this document at a language-server selection.
@@ -2545,6 +2865,7 @@ impl DocumentSession {
             let caret = source_caret.min(source.len());
             self.editor
                 .update(cx, |editor, cx| editor.set_selected_range(caret..caret, cx));
+            self.absorbed_source_text = self.editor.read(cx).text().clone();
             self.refused = false;
             self.sync_lsp_change(cx);
             return;
@@ -2760,17 +3081,18 @@ fn kind_for(path: &str) -> DocumentKind {
         .unwrap_or(DocumentKind::Plain)
 }
 
-/// Syntax language for the complete-source view, by file extension.
+/// Syntax language for the complete-source view, by file extension or filename.
 ///
 /// Unknown extensions use `text`, which the pinned highlighter installs
 /// without a grammar, so unsupported files stay readable instead of failing.
 fn editor_language(path: &str) -> SharedString {
-    let extension = std::path::Path::new(path)
+    let path = std::path::Path::new(path);
+    let extension = path
         .extension()
         .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default()
         .to_ascii_lowercase();
-    match extension.as_str() {
+    let lang = match extension.as_str() {
         "md" | "mdx" => "markdown",
         "astro" => "astro",
         "ts" | "mts" | "cts" => "typescript",
@@ -2778,13 +3100,65 @@ fn editor_language(path: &str) -> SharedString {
         "js" | "mjs" | "cjs" => "javascript",
         "json" | "jsonc" => "json",
         "css" | "scss" | "less" => "css",
-        "html" | "htm" => "html",
+        "html" | "htm" | "xml" | "svg" | "vue" => "html",
         "svelte" => "svelte",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
+        "sh" | "bash" | "zsh" => "bash",
+        "rs" => "rust",
+        "py" => "python",
+        "sql" => "sql",
+        "graphql" | "gql" => "graphql",
+        "diff" | "patch" => "diff",
+        "" => {
+            let name = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if name == "makefile" {
+                "make"
+            } else if name == ".env" || name.starts_with(".env.") {
+                "bash"
+            } else {
+                "text"
+            }
+        }
         _ => "text",
+    };
+    lang.into()
+}
+
+fn comment_syntax_for(path: &str, language: &str) -> Option<CommentSyntax> {
+    let path = std::path::Path::new(path);
+    if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str)
+        && let Some(syntax) = CommentSyntax::for_language(ext)
+    {
+        return Some(syntax);
     }
-    .into()
+    if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+        let lower = name.to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches('.');
+        if lower.starts_with(".env") {
+            return CommentSyntax::for_language("env");
+        }
+        if let Some(syntax) = CommentSyntax::for_language(trimmed) {
+            return Some(syntax);
+        }
+    }
+    CommentSyntax::for_language(language)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn language_display_for(path: &str, language: &str) -> &'static str {
+    let path = std::path::Path::new(path);
+    if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str) {
+        let display = code_edit::language_display_name(ext);
+        if display != "Plain text" {
+            return display;
+        }
+    }
+    code_edit::language_display_name(language)
 }
 
 /// Map a complete-source edit into the one visible segment that contains it.
@@ -3281,5 +3655,150 @@ mod tests {
             ))
         );
         assert_eq!(change.text, "b");
+    }
+
+    #[gpui_kit::test]
+    fn select_next_occurrence_selects_word_and_operates_on_complete_source_in_build(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let source = "---\ntitle: alpha\n---\nalpha beta alpha\n";
+        let (window, session) = mounted_session(cx, "src/posts/a.md", source);
+        cx.update_window(window, |_, window, cx| {
+            session.update(cx, |session, cx| {
+                session.set_source_view(true, window, cx);
+                let first_alpha = source.find("alpha").unwrap();
+                // Place an empty caret inside the frontmatter "alpha".
+                session.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range((first_alpha + 2)..(first_alpha + 2), cx);
+                });
+                let selected = session.select_next_occurrence(cx).expect("selects word");
+                assert_eq!(&source[selected.clone()], "alpha");
+                assert_eq!(selected, first_alpha..first_alpha + 5);
+
+                let second = session
+                    .select_next_occurrence(cx)
+                    .expect("selects second alpha");
+                assert_eq!(&source[second.clone()], "alpha");
+                assert!(second.start > selected.end);
+
+                let third = session
+                    .select_next_occurrence(cx)
+                    .expect("selects third alpha");
+                assert_eq!(&source[third.clone()], "alpha");
+                assert!(third.start > second.end);
+
+                assert_eq!(
+                    session.select_next_occurrence(cx),
+                    None,
+                    "all three occurrences are already selected"
+                );
+            });
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui_kit::test]
+    fn go_to_line_column_jumps_past_body_line_count_in_build_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // 3 lines of frontmatter + 2 lines of body (plus trailing newline = 6 lines total).
+        let source = "---\ntitle: One\n---\nfirst body\nsecond body\n";
+        let (window, session) = mounted_session(cx, "src/posts/a.md", source);
+        cx.update_window(window, |_, window, cx| {
+            session.update(cx, |session, cx| {
+                // In Writing mode, only the body is visible (3 lines including trailing newline).
+                assert_eq!(session.line_count(cx), 3);
+                assert!(!session.go_to_line_column(5, Some(4), window, cx));
+
+                // In Build mode, complete source has 6 lines; line 5 col 8 lands inside "second body".
+                session.set_source_view(true, window, cx);
+                assert_eq!(session.line_count(cx), 6);
+                assert!(session.go_to_line_column(5, Some(8), window, cx));
+                assert_eq!(session.cursor_line_column(cx), (5, 8));
+                // Out-of-range column clamps cleanly to end of line.
+                assert!(session.go_to_line_column(5, Some(99), window, cx));
+                assert_eq!(
+                    session.cursor_line_column(cx),
+                    (5, "second body".len() as u32 + 1)
+                );
+                assert!(!session.go_to_line_column(7, None, window, cx));
+            });
+        })
+        .expect("the window is open");
+    }
+
+    #[gpui_kit::test]
+    fn source_code_edit_commands_and_overview_diagnostics_work_end_to_end(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let source = "const a = 1;\nconst b = 2;\n";
+        let (window, session) = mounted_session(cx, "src/app.ts", source);
+        let (handle, uri) = shared_handle();
+        cx.update_window(window, |_, window, cx| {
+            session.update(cx, |session, cx| {
+                session.set_source_view(true, window, cx);
+                session.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(0..0, cx);
+                });
+                assert!(session.toggle_source_comment(window, cx));
+                assert_eq!(
+                    session.buffer.current_text(),
+                    "// const a = 1;\nconst b = 2;\n"
+                );
+                assert!(session.undo_source(window, cx));
+                assert_eq!(session.buffer.current_text(), source);
+
+                assert!(session.move_lines(false, window, cx));
+                assert_eq!(
+                    session.buffer.current_text(),
+                    "const b = 2;\nconst a = 1;\n"
+                );
+                assert!(session.duplicate_lines(window, cx));
+                assert_eq!(
+                    session.buffer.current_text(),
+                    "const b = 2;\nconst a = 1;\nconst a = 1;\n"
+                );
+
+                // Overview ruler + diagnostic navigation.
+                session.attach_lsp(
+                    handle,
+                    uri.clone(),
+                    LanguageId::TypeScript,
+                    ProviderSupport::default(),
+                    true,
+                    cx,
+                );
+                let diag = lsp_types::Diagnostic {
+                    range: lsp_types::Range::new(
+                        lsp_types::Position::new(1, 6),
+                        lsp_types::Position::new(1, 7),
+                    ),
+                    severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                    message: "duplicate".into(),
+                    ..Default::default()
+                };
+                session.apply_lsp_diagnostics(uri, Some(1), vec![diag], cx);
+                assert!(session.overview_diagnostics.is_some());
+                session.set_indentation(4, true, cx);
+                assert!(session.toggle_soft_wrap(window, cx));
+                let snap = session.status_snapshot(cx);
+                assert_eq!(snap.error_count, 1);
+                assert_eq!(snap.warning_count, 0);
+                assert_eq!(snap.language_display, "TypeScript");
+                assert_eq!(snap.tab_size, 4);
+                assert!(snap.hard_tabs);
+                assert!(snap.soft_wrap);
+
+                session.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(0..0, cx);
+                });
+                assert!(session.jump_to_diagnostic(true, window, cx));
+                assert_eq!(session.cursor_line_column(cx), (2, 7));
+
+                assert!(session.detach_lsp(cx).is_some());
+                assert!(session.overview_diagnostics.is_none());
+            });
+        })
+        .expect("the window is open");
     }
 }
