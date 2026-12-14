@@ -578,3 +578,221 @@ fn creation_inputs_parse_and_reject_invalid_values() {
         ScalarValue::List(vec!["a".into(), "b".into()])
     );
 }
+
+#[test]
+fn project_file_and_folder_creation_enforces_containment_and_refuses_collisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+
+    // Create nested file (including dotfiles like .env.example) and folder.
+    let created_file =
+        operations::create_project_file(&root, Path::new("src/components/Button.astro")).unwrap();
+    assert_eq!(created_file, root.join("src/components/Button.astro"));
+    assert_eq!(fs::read(&created_file).unwrap(), b"");
+
+    let dotfile = operations::create_project_file(&root, Path::new(".env.example")).unwrap();
+    assert_eq!(dotfile, root.join(".env.example"));
+
+    let created_folder =
+        operations::create_project_folder(&root, Path::new("src/layouts/docs")).unwrap();
+    assert_eq!(created_folder, root.join("src/layouts/docs"));
+    assert!(created_folder.is_dir());
+
+    // Collisions are refused for both files and folders.
+    assert!(matches!(
+        operations::create_project_file(&root, Path::new("src/components/Button.astro")),
+        Err(OperationError::Collision(_))
+    ));
+    assert!(matches!(
+        operations::create_project_file(&root, Path::new("src/layouts/docs")),
+        Err(OperationError::Collision(_))
+    ));
+    assert!(matches!(
+        operations::create_project_folder(&root, Path::new("src/layouts/docs")),
+        Err(OperationError::Collision(_))
+    ));
+    assert!(matches!(
+        operations::create_project_folder(&root, Path::new("src/components/Button.astro")),
+        Err(OperationError::Collision(_))
+    ));
+
+    // Parent that is an existing file is refused.
+    assert!(matches!(
+        operations::create_project_file(&root, Path::new("src/components/Button.astro/child.ts")),
+        Err(OperationError::NotADirectory(_))
+    ));
+
+    // Traversal, absolute paths, and empty/invalid names are refused.
+    for bad in ["../escape.txt", "src/../../escape.txt", "/etc/passwd"] {
+        assert!(
+            matches!(
+                operations::create_project_file(&root, Path::new(bad)),
+                Err(OperationError::OutsideProject(_))
+            ),
+            "{bad} must be refused"
+        );
+        assert!(
+            matches!(
+                operations::create_project_folder(&root, Path::new(bad)),
+                Err(OperationError::OutsideProject(_))
+            ),
+            "{bad} must be refused"
+        );
+    }
+    for bad in ["", ".", "trailing.", "trailing "] {
+        assert!(
+            matches!(
+                operations::create_project_file(&root, Path::new(bad)),
+                Err(OperationError::InvalidName(_))
+            ),
+            "{bad:?} must be refused"
+        );
+    }
+}
+
+#[test]
+fn project_path_rename_and_trash_handle_files_folders_and_safety_guards() {
+    struct RecordingTrash {
+        fail: bool,
+        trashed: Mutex<Vec<std::path::PathBuf>>,
+    }
+    impl TrashBackend for RecordingTrash {
+        fn trash(&self, path: &Path) -> Result<(), String> {
+            if self.fail {
+                return Err("trash unavailable".into());
+            }
+            self.trashed.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    operations::create_project_folder(&root, Path::new("src/old")).unwrap();
+    operations::create_project_folder(&root, Path::new("src/dest")).unwrap();
+    let file = operations::create_project_file(&root, Path::new("src/old/index.ts")).unwrap();
+    fs::write(&file, "export const x = 1;\n").unwrap();
+    operations::create_project_file(&root, Path::new("src/dest/taken.ts")).unwrap();
+
+    // Rename file preserving contents.
+    let renamed_file = operations::rename_project_path(
+        &root,
+        Path::new("src/old/index.ts"),
+        Path::new("src/old/main.ts"),
+    )
+    .unwrap();
+    assert_eq!(renamed_file, root.join("src/old/main.ts"));
+    assert_eq!(
+        fs::read_to_string(&renamed_file).unwrap(),
+        "export const x = 1;\n"
+    );
+
+    // Rename folder.
+    let renamed_dir =
+        operations::rename_project_path(&root, Path::new("src/old"), Path::new("src/renamed"))
+            .unwrap();
+    assert_eq!(renamed_dir, root.join("src/renamed"));
+    assert!(root.join("src/renamed/main.ts").is_file());
+
+    // Refuse collision and moving a folder into itself.
+    assert!(matches!(
+        operations::rename_project_path(
+            &root,
+            Path::new("src/renamed/main.ts"),
+            Path::new("src/dest/taken.ts"),
+        ),
+        Err(OperationError::Collision(_))
+    ));
+    assert!(matches!(
+        operations::rename_project_path(
+            &root,
+            Path::new("src/renamed"),
+            Path::new("src/renamed/sub"),
+        ),
+        Err(OperationError::InvalidName(_))
+    ));
+
+    // Trash failure must not delete the path; success records the canonical path.
+    let failing = RecordingTrash {
+        fail: true,
+        trashed: Mutex::new(Vec::new()),
+    };
+    assert!(matches!(
+        operations::trash_project_path(&root, Path::new("src/renamed"), &failing),
+        Err(OperationError::TrashFailed { .. })
+    ));
+    assert!(root.join("src/renamed").is_dir());
+
+    let succeeding = RecordingTrash {
+        fail: false,
+        trashed: Mutex::new(Vec::new()),
+    };
+    let trashed_file =
+        operations::trash_project_path(&root, Path::new("src/renamed/main.ts"), &succeeding)
+            .unwrap();
+    let trashed_dir =
+        operations::trash_project_path(&root, Path::new("src/renamed"), &succeeding).unwrap();
+    assert_eq!(trashed_file, root.join("src/renamed/main.ts"));
+    assert_eq!(trashed_dir, root.join("src/renamed"));
+    assert_eq!(
+        *succeeding.trashed.lock().unwrap(),
+        vec![root.join("src/renamed/main.ts"), root.join("src/renamed")]
+    );
+
+    // Trashing root or escaping root is refused.
+    for bad in ["", ".", "..", "../outside", "/tmp"] {
+        assert!(
+            operations::trash_project_path(&root, Path::new(bad), &succeeding).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn generic_project_operations_refuse_symlink_escapes() {
+    struct NoopTrash;
+    impl TrashBackend for NoopTrash {
+        fn trash(&self, _path: &Path) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret.txt"), "secret").unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("escape_dir")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), root.join("escape_file"))
+        .unwrap();
+    operations::create_project_file(&root, Path::new("real.txt")).unwrap();
+
+    assert!(matches!(
+        operations::create_project_file(&root, Path::new("escape_dir/new.txt")),
+        Err(OperationError::Symlink(_))
+    ));
+    assert!(matches!(
+        operations::create_project_folder(&root, Path::new("escape_dir/new_dir")),
+        Err(OperationError::Symlink(_))
+    ));
+    assert!(matches!(
+        operations::rename_project_path(&root, Path::new("escape_file"), Path::new("moved.txt"),),
+        Err(OperationError::Symlink(_))
+    ));
+    assert!(matches!(
+        operations::rename_project_path(
+            &root,
+            Path::new("real.txt"),
+            Path::new("escape_dir/real.txt"),
+        ),
+        Err(OperationError::Symlink(_))
+    ));
+    assert!(matches!(
+        operations::trash_project_path(&root, Path::new("escape_file"), &NoopTrash),
+        Err(OperationError::Symlink(_))
+    ));
+    assert!(matches!(
+        operations::trash_project_path(&root, Path::new("escape_dir/secret.txt"), &NoopTrash),
+        Err(OperationError::Symlink(_))
+    ));
+}

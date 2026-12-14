@@ -1225,3 +1225,277 @@ fn io_error(path: &Path, error: io::Error) -> OperationError {
         message: error.to_string(),
     }
 }
+
+/// Create an empty file at `relative_path` under `root`.
+///
+/// Missing parent directories inside `root` are created step-by-step after
+/// checking every ancestor is a real directory contained in `root`. Refuses
+/// existing files, directories, symlinks, traversal segments, and absolute
+/// paths. Writes the file exclusively with `create_new(true)`.
+pub fn create_project_file(root: &Path, relative_path: &Path) -> Result<PathBuf, OperationError> {
+    let canonical_root = canonical_project_root(root)?;
+    let segments = parse_project_relative(relative_path)?;
+    let (file_name, parent_segments) = segments
+        .split_last()
+        .ok_or_else(|| OperationError::InvalidName(relative_path.display().to_string()))?;
+    let parent = ensure_project_directories(&canonical_root, parent_segments)?;
+    let target = parent.join(file_name);
+    refuse_existing(&target)?;
+    write_new_file(&target, &[])?;
+    let canonical = fs::canonicalize(&target).map_err(|error| io_error(&target, error))?;
+    if !canonical.starts_with(&canonical_root) {
+        let _ = fs::remove_file(&target);
+        return Err(OperationError::OutsideProject(canonical));
+    }
+    tracing::info!(path = %canonical.display(), "created a project file");
+    Ok(canonical)
+}
+
+/// Create a directory at `relative_path` under `root`.
+///
+/// Missing ancestor directories inside `root` are created step-by-step after
+/// checking containment and symlinks. Refuses an existing file, folder, or
+/// symlink at `relative_path`, as well as traversal and absolute paths.
+pub fn create_project_folder(root: &Path, relative_path: &Path) -> Result<PathBuf, OperationError> {
+    let canonical_root = canonical_project_root(root)?;
+    let segments = parse_project_relative(relative_path)?;
+    let (folder_name, parent_segments) = segments
+        .split_last()
+        .ok_or_else(|| OperationError::InvalidName(relative_path.display().to_string()))?;
+    let parent = ensure_project_directories(&canonical_root, parent_segments)?;
+    let target = parent.join(folder_name);
+    refuse_existing(&target)?;
+    fs::create_dir(&target).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => OperationError::Collision(target.clone()),
+        _ => io_error(&target, error),
+    })?;
+    let canonical = fs::canonicalize(&target).map_err(|error| io_error(&target, error))?;
+    if !canonical.starts_with(&canonical_root) {
+        let _ = fs::remove_dir(&target);
+        return Err(OperationError::OutsideProject(canonical));
+    }
+    tracing::info!(path = %canonical.display(), "created a project folder");
+    Ok(canonical)
+}
+
+/// Rename or move an existing file or folder inside `root`.
+///
+/// Both `from_relative` and `to_relative` must stay strictly within `root`
+/// without traversing symlinks. Refuses collisions at `to_relative`, moving a
+/// directory into itself, and missing destination parent directories.
+pub fn rename_project_path(
+    root: &Path,
+    from_relative: &Path,
+    to_relative: &Path,
+) -> Result<PathBuf, OperationError> {
+    let canonical_root = canonical_project_root(root)?;
+    let from_segments = parse_project_relative(from_relative)?;
+    let to_segments = parse_project_relative(to_relative)?;
+
+    let source = resolve_existing_project_path(&canonical_root, &from_segments)?;
+    let (dest_name, dest_parent_segments) = to_segments
+        .split_last()
+        .ok_or_else(|| OperationError::InvalidName(to_relative.display().to_string()))?;
+    let dest_parent = resolve_existing_project_directory(&canonical_root, dest_parent_segments)?;
+    let destination = dest_parent.join(dest_name);
+
+    if source == destination {
+        return Ok(source);
+    }
+    if source.is_dir() && destination.starts_with(&source) {
+        return Err(OperationError::InvalidName(
+            to_relative.display().to_string(),
+        ));
+    }
+    refuse_existing(&destination)?;
+    fs::rename(&source, &destination).map_err(|error| io_error(&destination, error))?;
+    let canonical =
+        fs::canonicalize(&destination).map_err(|error| io_error(&destination, error))?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err(OperationError::OutsideProject(canonical));
+    }
+    tracing::info!(
+        from = %source.display(),
+        to = %canonical.display(),
+        "renamed a project path"
+    );
+    Ok(canonical)
+}
+
+/// Move an existing file or folder inside `root` to the desktop trash.
+///
+/// Refuses the project root itself, symlinks, traversal segments, and any path
+/// resolving outside `root`. Never falls back to permanent deletion.
+pub fn trash_project_path(
+    root: &Path,
+    relative_path: &Path,
+    trash: &dyn TrashBackend,
+) -> Result<PathBuf, OperationError> {
+    let canonical_root = canonical_project_root(root)?;
+    let segments = parse_project_relative(relative_path)?;
+    let resolved = resolve_existing_project_path(&canonical_root, &segments)?;
+    if resolved == canonical_root {
+        return Err(OperationError::OutsideProject(resolved));
+    }
+    trash
+        .trash(&resolved)
+        .map_err(|message| OperationError::TrashFailed {
+            path: resolved.clone(),
+            message,
+        })?;
+    tracing::info!(path = %resolved.display(), "moved a project path to the trash");
+    Ok(resolved)
+}
+
+fn canonical_project_root(root: &Path) -> Result<PathBuf, OperationError> {
+    let canonical = fs::canonicalize(root).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => OperationError::Missing(root.to_path_buf()),
+        _ => io_error(root, error),
+    })?;
+    if !canonical.is_dir() {
+        return Err(OperationError::NotADirectory(canonical));
+    }
+    Ok(canonical)
+}
+
+fn parse_project_relative(relative_path: &Path) -> Result<Vec<String>, OperationError> {
+    if relative_path.as_os_str().is_empty() {
+        return Err(OperationError::InvalidName(String::new()));
+    }
+    let mut segments = Vec::new();
+    for component in relative_path.components() {
+        match component {
+            Component::Normal(segment) => {
+                let text = segment.to_str().ok_or_else(|| {
+                    OperationError::InvalidName(relative_path.display().to_string())
+                })?;
+                validate_project_segment(text)?;
+                segments.push(text.to_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(OperationError::OutsideProject(relative_path.to_path_buf()));
+            }
+            Component::CurDir => {
+                return Err(OperationError::InvalidName(
+                    relative_path.display().to_string(),
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(OperationError::InvalidName(
+            relative_path.display().to_string(),
+        ));
+    }
+    Ok(segments)
+}
+
+fn validate_project_segment(name: &str) -> Result<(), OperationError> {
+    let invalid = || OperationError::InvalidName(name.to_owned());
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(invalid());
+    }
+    if name.len() > 255 {
+        return Err(invalid());
+    }
+    if name.ends_with(['.', ' ']) {
+        return Err(invalid());
+    }
+    if name
+        .chars()
+        .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn ensure_project_directories(
+    canonical_root: &Path,
+    segments: &[String],
+) -> Result<PathBuf, OperationError> {
+    let mut current = canonical_root.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(OperationError::Symlink(current));
+                }
+                if !metadata.is_dir() {
+                    return Err(OperationError::NotADirectory(current));
+                }
+                let canonical =
+                    fs::canonicalize(&current).map_err(|error| io_error(&current, error))?;
+                if !canonical.starts_with(canonical_root) {
+                    return Err(OperationError::OutsideProject(canonical));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|err| io_error(&current, err))?;
+                let canonical =
+                    fs::canonicalize(&current).map_err(|err| io_error(&current, err))?;
+                if !canonical.starts_with(canonical_root) {
+                    let _ = fs::remove_dir(&current);
+                    return Err(OperationError::OutsideProject(canonical));
+                }
+            }
+            Err(error) => return Err(io_error(&current, error)),
+        }
+    }
+    Ok(current)
+}
+
+fn resolve_existing_project_directory(
+    canonical_root: &Path,
+    segments: &[String],
+) -> Result<PathBuf, OperationError> {
+    let mut current = canonical_root.to_path_buf();
+    for segment in segments {
+        current.push(segment);
+        let metadata = fs::symlink_metadata(&current).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => OperationError::Missing(current.clone()),
+            _ => io_error(&current, error),
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(OperationError::Symlink(current));
+        }
+        if !metadata.is_dir() {
+            return Err(OperationError::NotADirectory(current));
+        }
+    }
+    let canonical = fs::canonicalize(&current).map_err(|error| io_error(&current, error))?;
+    if !canonical.starts_with(canonical_root) {
+        return Err(OperationError::OutsideProject(canonical));
+    }
+    if !canonical.is_dir() {
+        return Err(OperationError::NotADirectory(canonical));
+    }
+    Ok(canonical)
+}
+
+fn resolve_existing_project_path(
+    canonical_root: &Path,
+    segments: &[String],
+) -> Result<PathBuf, OperationError> {
+    let (leaf, parent_segments) = segments
+        .split_last()
+        .ok_or_else(|| OperationError::InvalidName(String::new()))?;
+    let parent = resolve_existing_project_directory(canonical_root, parent_segments)?;
+    let target = parent.join(leaf);
+    let metadata = fs::symlink_metadata(&target).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => OperationError::Missing(target.clone()),
+        _ => io_error(&target, error),
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(OperationError::Symlink(target));
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        return Err(OperationError::NotAFile(target));
+    }
+    let canonical = fs::canonicalize(&target).map_err(|error| io_error(&target, error))?;
+    if !canonical.starts_with(canonical_root) || canonical == canonical_root {
+        return Err(OperationError::OutsideProject(canonical));
+    }
+    Ok(canonical)
+}

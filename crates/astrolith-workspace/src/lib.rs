@@ -16,6 +16,8 @@ pub mod operations;
 pub mod paths;
 /// Reference-target options from file and JSON data collections.
 pub mod references;
+/// GUI-free workspace text search engine.
+pub mod search;
 /// Bounded filesystem watcher batches.
 pub mod watcher;
 
