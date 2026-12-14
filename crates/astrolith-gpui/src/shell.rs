@@ -79,6 +79,15 @@ use gpui_kit::{
     WindowBounds, WindowOptions, deferred, div, point, prelude::*, px, rems, size,
 };
 
+/// Height of the top title bar in rem.
+const TITLE_BAR_HEIGHT_REM: f32 = 3.5;
+
+/// Height of the auto-hidden writer chrome top hover edge in pixels.
+const CHROME_TOP_EDGE_PX: f32 = 4.;
+
+/// Height of the Build mode buffer tab strip in rem (matches `h_9`).
+const BUILD_TAB_STRIP_HEIGHT_REM: f32 = 2.25;
+
 /// Latest global and project snapshots, flushed by the quit observer.
 #[derive(Clone)]
 struct LatestPreferences {
@@ -470,6 +479,7 @@ impl Shell {
             WorkspacePanel::new("navigator-panel", "", "", window, cx)
                 .with_placeholders(Some("shell.panel.project"), Some("shell.empty.navigator"))
                 .with_surface()
+                .with_floating(mode == WorkspaceMode::Writing)
         });
         let document = cx.new(|cx| {
             WorkspacePanel::new("document-panel", "", "", window, cx).with_placeholders(
@@ -2006,6 +2016,9 @@ impl Shell {
     ) {
         layout.clamp(f32::from(window.viewport_size().width));
         self.applying_layout = true;
+        self.navigator.update(cx, |panel, cx| {
+            panel.set_floating(self.mode == WorkspaceMode::Writing, cx)
+        });
         if self.mode == WorkspaceMode::Writing {
             self.library_open = layout.sidebar_visible;
             self.document_header.update(cx, |header, cx| {
@@ -2141,7 +2154,7 @@ impl Shell {
         div()
             .id("build-tabs")
             .test_support()
-            .h_9()
+            .h(rems(BUILD_TAB_STRIP_HEIGHT_REM))
             .flex_shrink_0()
             .h_flex()
             .items_center()
@@ -2482,31 +2495,70 @@ impl Shell {
         true
     }
 
-    /// Top edge of a floating sheet, below the visible chrome.
+    /// Per-side inset from outer window bounds to the visible shell frame.
+    ///
+    /// On Linux client-side decorated windows, `WindowBorder` pads the shell by
+    /// the shadow and 1 px frame border on untiled edges, while `gpui_base::Sheet`
+    /// anchors at outer window `(0, 0)`.
+    fn window_frame_insets(window: &Window) -> gpui_kit::Edges<Pixels> {
+        let mut insets = gpui_kit::component::window_paddings(window);
+        if let gpui_kit::Decorations::Client { tiling } = window.window_decorations() {
+            if !tiling.top {
+                insets.top += px(1.);
+            }
+            if !tiling.right {
+                insets.right += px(1.);
+            }
+            if !tiling.bottom {
+                insets.bottom += px(1.);
+            }
+            if !tiling.left {
+                insets.left += px(1.);
+            }
+        }
+        insets
+    }
+
+    /// Bottom edge of all visible top chrome in outer window coordinates.
+    fn chrome_bottom(&self, window: &Window) -> Pixels {
+        let rem = window.rem_size();
+        let frame = Self::window_frame_insets(window);
+        let chrome_hidden = self.chrome.is_hidden() && self.warning.is_none();
+        let top_bar = if chrome_hidden {
+            px(CHROME_TOP_EDGE_PX)
+        } else {
+            rems(TITLE_BAR_HEIGHT_REM).to_pixels(rem)
+        };
+        let secondary = match self.mode {
+            WorkspaceMode::Writing => {
+                rems(crate::editor::header::RAIL_HEIGHT_REM).to_pixels(rem) + px(1.)
+            }
+            WorkspaceMode::Build if !chrome_hidden => {
+                rems(BUILD_TAB_STRIP_HEIGHT_REM).to_pixels(rem)
+            }
+            WorkspaceMode::Build | WorkspaceMode::Preview => px(0.),
+        };
+        frame.top + top_bar + secondary
+    }
+
+    /// Top edge of a floating sheet, inset below the visible chrome.
     fn sheet_top(&self, window: &Window) -> Pixels {
-        if self.chrome.is_hidden() && self.warning.is_none() {
-            rems(0.75).to_pixels(window.rem_size())
-        } else if self.mode == WorkspaceMode::Build {
-            // Title bar plus the Build tab strip.
-            rems(6.).to_pixels(window.rem_size())
-        } else {
-            rems(4.).to_pixels(window.rem_size())
-        }
+        self.chrome_bottom(window) + window.rem_size()
     }
 
-    /// Top of the modal backdrop: below the document header so chrome stays usable.
+    /// Top of the modal backdrop: flush with the bottom of visible chrome so
+    /// title-bar, document-header and build-tab controls stay directly usable.
     fn dismiss_top(&self, window: &Window) -> Pixels {
-        if self.chrome.is_hidden() && self.warning.is_none() {
-            self.sheet_top(window)
-        } else {
-            self.sheet_top(window) + rems(3.25).to_pixels(window.rem_size())
-        }
+        self.chrome_bottom(window)
     }
 
-    /// One width for every floating sheet, clamped to the window.
+    /// One width for every floating sheet, clamped to the visible frame.
     fn sheet_width(&self, window: &Window) -> Pixels {
         let rem = window.rem_size();
-        let available = (window.viewport_size().width - rems(2.).to_pixels(rem)).max(px(0.));
+        let frame = Self::window_frame_insets(window);
+        let available =
+            (window.viewport_size().width - frame.left - frame.right - rems(2.).to_pixels(rem))
+                .max(px(0.));
         rems(26.)
             .to_pixels(rem)
             .min(available)
@@ -2699,9 +2751,10 @@ impl Shell {
             return None;
         }
         let git_focus = self.git_focus.clone()?;
+        let frame = Self::window_frame_insets(window);
         let inset = window.rem_size();
         let width = self.sheet_width(window);
-        let right = inset - (width + inset) * (1. - presence.progress);
+        let right = frame.right + inset - (width + inset) * (1. - presence.progress);
         let (project_name, status) = {
             let project = self.project.read(cx);
             (
@@ -3034,7 +3087,7 @@ impl Shell {
             .absolute()
             .top(self.sheet_top(window))
             .right(right)
-            .bottom(inset)
+            .bottom(frame.bottom + inset)
             .w(width)
             .occlude()
             .v_flex()
@@ -3066,10 +3119,10 @@ impl Shell {
                     div()
                         .id("git-panel-dismiss")
                         .absolute()
-                        .left_0()
-                        .right_0()
+                        .left(frame.left)
+                        .right(frame.right)
                         .top(self.dismiss_top(window))
-                        .bottom_0()
+                        .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
                             let _ = dismiss_owner
@@ -3199,9 +3252,10 @@ impl Shell {
         if !self.inspector_open && presence.progress <= 0. {
             return None;
         }
+        let frame = Self::window_frame_insets(window);
         let inset = window.rem_size();
         let width = self.sheet_width(window);
-        let right = inset - (width + inset) * (1. - presence.progress);
+        let right = frame.right + inset - (width + inset) * (1. - presence.progress);
         let project = self.project.read(cx);
         let subtitle = project
             .open_tabs()
@@ -3222,7 +3276,7 @@ impl Shell {
             .absolute()
             .top(self.sheet_top(window))
             .right(right)
-            .bottom(inset)
+            .bottom(frame.bottom + inset)
             .w(width)
             .occlude()
             .v_flex()
@@ -3261,10 +3315,10 @@ impl Shell {
                     div()
                         .id("frontmatter-inspector-dismiss")
                         .absolute()
-                        .left_0()
-                        .right_0()
+                        .left(frame.left)
+                        .right(frame.right)
                         .top(self.dismiss_top(window))
-                        .bottom_0()
+                        .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
                             let _ = dismiss_owner
@@ -3294,16 +3348,17 @@ impl Shell {
         if !self.library_open && presence.progress <= 0. {
             return None;
         }
+        let frame = Self::window_frame_insets(window);
         let inset = window.rem_size();
         let width = self.sheet_width(window);
-        let left = inset - (width + inset) * (1. - presence.progress);
+        let left = frame.left + inset - (width + inset) * (1. - presence.progress);
         let surface = div()
             .id("writing-library-surface")
             .test_support()
             .absolute()
             .left(left)
             .top(self.sheet_top(window))
-            .bottom(inset)
+            .bottom(frame.bottom + inset)
             .w(width)
             .occlude()
             .overflow_hidden()
@@ -3328,10 +3383,10 @@ impl Shell {
                     div()
                         .id("writing-library-dismiss")
                         .absolute()
-                        .left_0()
-                        .right_0()
+                        .left(frame.left)
+                        .right(frame.right)
                         .top(self.dismiss_top(window))
-                        .bottom_0()
+                        .bottom(frame.bottom)
                         .occlude()
                         .on_any_mouse_down(move |_, window, cx| {
                             let _ = dismiss_owner
@@ -4757,7 +4812,7 @@ impl Render for Shell {
                 div()
                     .id("chrome-top-edge")
                     .test_support()
-                    .h(px(4.))
+                    .h(px(CHROME_TOP_EDGE_PX))
                     .w_full()
                     .flex_shrink_0()
                     .bg(cx.theme().tab_bar)
@@ -4768,7 +4823,7 @@ impl Render for Shell {
                     .flex_shrink_0()
                     .child(
                         TitleBar::new()
-                            .h(rems(3.5))
+                            .h(rems(TITLE_BAR_HEIGHT_REM))
                             .on_close_window(move |_, window, cx| {
                                 let clean = close_owner
                                     .update(cx, |project, cx| {
@@ -5535,6 +5590,111 @@ mod tests {
         })
         .unwrap();
         assert!(view.read_with(cx, |shell, _| shell.git_open));
+    }
+
+    #[gpui_kit::test]
+    async fn floating_sheets_clear_top_chrome_and_keep_triggers_clickable(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = project_fixture("sheet-clearance-site");
+        std::fs::write(
+            directory.path().join("src/content/first.md"),
+            "---\ntitle: First\n---\n# First\n",
+        )
+        .unwrap();
+        let (handle, view) = mount(cx, GlobalPreferences::default());
+
+        // Writing mode with no open document: the library sheet clears the
+        // document header and leaves its trigger directly clickable.
+        cx.update_window(handle.into(), |_, window, cx| {
+            cx.set_reduce_motion(true);
+            window.render_frame(cx);
+            window.click("toggle-library", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let header = window.find("document-header").bounds();
+            let library = window.find("writing-library-surface").bounds();
+            assert!(
+                (library.top() - header.bottom() - window.rem_size()).abs() <= px(1.),
+                "library sheet ({:?}) must sit 1rem below document header ({:?})",
+                library.top(),
+                header.bottom(),
+            );
+            window.click("toggle-library", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).library_open,
+                "toggle-library must remain clickable while library sheet is open"
+            );
+        })
+        .unwrap();
+
+        // Writing mode with an open document: the frontmatter inspector sheet
+        // also clears the document header and leaves its trigger clickable.
+        let _ = open_first_entry(cx, handle, &view, directory.path().to_path_buf()).await;
+        cx.update_window(handle.into(), |_, window, cx| {
+            cx.set_reduce_motion(true);
+            window.render_frame(cx);
+            window.click("toggle-inspector", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let header = window.find("document-header").bounds();
+            let inspector = window.find("frontmatter-inspector-surface").bounds();
+            assert!(
+                (inspector.top() - header.bottom() - window.rem_size()).abs() <= px(1.),
+                "inspector sheet ({:?}) must sit 1rem below document header ({:?})",
+                inspector.top(),
+                header.bottom(),
+            );
+            window.click("toggle-inspector", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).inspector_open,
+                "toggle-inspector must remain clickable while inspector sheet is open"
+            );
+        })
+        .unwrap();
+
+        // Build mode: the Git sheet clears the Build tab strip and clicking
+        // directly beneath the tab strip dismisses it.
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |shell, cx| {
+                shell.set_mode(WorkspaceMode::Build, window, cx)
+            });
+            window.render_frame(cx);
+            window.click("build-source-control", cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let strip = window.find("build-tabs").bounds();
+            let git = window.find("git-inspector-surface").bounds();
+            assert!(
+                (git.top() - strip.bottom() - window.rem_size()).abs() <= px(1.),
+                "git sheet ({:?}) must sit 1rem below build tab strip ({:?})",
+                git.top(),
+                strip.bottom(),
+            );
+            window.click_at("document-panel", point(px(40.), px(8.)), cx);
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !view.read(cx).git_open,
+                "clicking directly below build tab strip must dismiss the git sheet"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

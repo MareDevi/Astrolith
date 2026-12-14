@@ -43,6 +43,8 @@ pub(crate) struct WorkspacePanel {
     code: bool,
     /// Whether this panel is navigation chrome and uses the sidebar surface.
     surface: bool,
+    /// Hosted inside a floating rounded sheet that owns the background fill.
+    floating: bool,
     /// Alt-hover preview and its in-flight request.
     preview: ImagePreviewState,
     preview_source: Option<PreviewSource>,
@@ -293,6 +295,7 @@ impl WorkspacePanel {
             prose: None,
             code: false,
             surface: false,
+            floating: false,
             preview: ImagePreviewState::default(),
             preview_source: None,
             preview_started: None,
@@ -304,6 +307,21 @@ impl WorkspacePanel {
     pub(crate) fn with_surface(mut self) -> Self {
         self.surface = true;
         self
+    }
+
+    /// Omit the panel's own rectangular fill when hosted in a rounded sheet.
+    pub(crate) fn with_floating(mut self, floating: bool) -> Self {
+        self.floating = floating;
+        self
+    }
+
+    /// Update whether this panel is hosted in a rounded floating sheet.
+    pub(crate) fn set_floating(&mut self, floating: bool, cx: &mut Context<Self>) {
+        if self.floating == floating {
+            return;
+        }
+        self.floating = floating;
+        cx.notify();
     }
 
     /// Hide the preview and cancel its request.
@@ -446,10 +464,12 @@ impl Render for WorkspacePanel {
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(if self.surface {
-                cx.theme().sidebar
-            } else {
-                cx.theme().background
+            .when(!self.floating, |panel| {
+                panel.bg(if self.surface {
+                    cx.theme().sidebar
+                } else {
+                    cx.theme().background
+                })
             })
             .text_color(cx.theme().foreground)
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {

@@ -135,7 +135,7 @@ Derived from `settings.panel_radius` (clamped `0..=20 px`) in `theme::apply`:
   - Centered `RenderedDocument` inside `size_full().v_flex()` (vertically centered `ui::empty_state` when no document is open), edge-mounted `gpui_kit::base::Scrollbar`, `.cursor_text()` canvas, and pointing-hand cursor strictly over hovered links.
 - **Floating Sheets (Library, Frontmatter Inspector, Git Source Control)**:
   - All three use `deferred(gpui_kit::base::Sheet)` + `.focus_trap(...)` + Escape dismissal + shell-level mutual exclusion (opening one closes the others; dialogs take precedence).
-  - Width: `rems(20.)..=rems(26.)` clamped to viewport. Top offset (`sheet_top`) adapts dynamically to visible chrome (`rems(6.)` in Build mode below TitleBar + Build tab strip, `rems(4.)` in Writing/Preview, `rems(0.75)` when writer chrome is auto-hidden).
+  - Width: `rems(20.)..=rems(26.)` clamped to the visible window frame. Top offset (`sheet_top`) sits one `rem` inset below all visible top chrome (`TitleBar` + `DocumentHeader` in Writing mode, `TitleBar` + `build_tab_strip` in Build mode, `TitleBar` in Preview, and `chrome-top-edge` + `DocumentHeader` when writer chrome is auto-hidden), with the dismiss backdrop starting flush at the chrome bottom and accounting for Linux client-side decoration frame insets so chrome triggers remain uncovered and clickable.
 - **Bottom Status Bar**: `gpui_kit::component::status_bar::StatusBar` (rem-scaled, dismissable transient status).
 
 ---
